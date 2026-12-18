@@ -43,27 +43,75 @@ type adminRuntimeInfo struct {
 	BarkEnabled       bool
 	WebhookEnabled    bool
 	ZSignEnabled      bool
+	OIDCEnabled       bool
+	OIDCLabel         string
 	UploadTokenCount  int
 }
 
-func (s *Server) handleAdminIndex(w http.ResponseWriter, r *http.Request) {
-	setPublicPrivacyHeaders(w)
-	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
+func (s *Server) buildRuntimeInfo() adminRuntimeInfo {
+	uptime := time.Since(s.startedAt)
+	if uptime < 0 {
+		uptime = 0
+	}
+	version := s.cfg.Version
+	if version == "" {
+		version = "dev"
+	}
+	commit := s.cfg.Commit
+	if commit == "" {
+		commit = "local"
+	}
+	oidcLabel := ""
+	if s.oidc != nil {
+		oidcLabel = s.cfg.OIDC.Label()
+	}
+	return adminRuntimeInfo{
+		Version:           version,
+		Commit:            commit,
+		Uptime:            formatHumanDuration(uptime),
+		BaseURL:           s.cfg.BaseURL,
+		PreviewDomain:     s.cfg.PreviewDomain,
+		DefaultTTL:        s.cfg.DefaultTTL,
+		MaxUploadBytes:    s.cfg.MaxUploadBytes,
+		MaxStorageBytes:   s.cfg.MaxStorageBytes,
+		MaxReleasesPerApp: s.cfg.MaxReleasesPerApp,
+		GCInterval:        s.cfg.GCInterval,
+		BarkEnabled:       s.cfg.BarkURL != "",
+		WebhookEnabled:    s.cfg.WebhookURL != "",
+		ZSignEnabled:      s.cfg.ZSign.Enabled(),
+		OIDCEnabled:       s.oidc != nil,
+		OIDCLabel:         oidcLabel,
+		UploadTokenCount:  len(s.cfg.UploadTokens),
+	}
+}
 
-	authed := s.isAdminSession(r)
+func (s *Server) handleAdminIndex(w http.ResponseWriter, r *http.Request) {
+	s.setAdminPageHeaders(w)
+	ctx := r.Context()
+
+	sess, authed := s.currentAdminSession(r)
 	if !authed {
+		errMsg := r.URL.Query().Get("err")
+		if s.oidc != nil && s.cfg.OIDC.AutoRedirect && errMsg == "" && r.URL.Query().Get("local") != "1" {
+			http.Redirect(w, r, "/admin/auth/oidc/login", http.StatusFound)
+			return
+		}
+		acc, accErr := s.store.GetAdminAccount(ctx)
+		hasLocal := accErr == nil && acc != nil
+		tokenLoginAllowed, _ := s.isTokenLoginAllowed(ctx)
 		_ = s.tmpl.ExecuteTemplate(w, "admin.html", map[string]any{
-			"Authenticated": false,
-			"Error":         r.URL.Query().Get("err"),
+			"Authenticated":     false,
+			"Error":             errMsg,
+			"HasLocalAccount":   hasLocal,
+			"LocalTOTPEnabled":  hasLocal && acc.TOTPEnabled,
+			"TokenLoginAllowed": tokenLoginAllowed,
+			"OIDCEnabled":       s.oidc != nil,
+			"OIDCLabel":         s.cfg.OIDC.Label(),
 		})
 		return
 	}
 
 	now := s.now()
-	ctx := r.Context()
 	appFilter := strings.TrimSpace(r.URL.Query().Get("app"))
 	kindFilter := model.Kind(strings.TrimSpace(r.URL.Query().Get("kind")))
 	queryFilter := strings.TrimSpace(r.URL.Query().Get("q"))
@@ -133,38 +181,15 @@ func (s *Server) handleAdminIndex(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	uptime := time.Since(s.startedAt)
-	if uptime < 0 {
-		uptime = 0
-	}
-	version := s.cfg.Version
-	if version == "" {
-		version = "dev"
-	}
-	commit := s.cfg.Commit
-	if commit == "" {
-		commit = "local"
-	}
-
-	runtimeInfo := adminRuntimeInfo{
-		Version:           version,
-		Commit:            commit,
-		Uptime:            formatHumanDuration(uptime),
-		BaseURL:           s.cfg.BaseURL,
-		PreviewDomain:     s.cfg.PreviewDomain,
-		DefaultTTL:        s.cfg.DefaultTTL,
-		MaxUploadBytes:    s.cfg.MaxUploadBytes,
-		MaxStorageBytes:   s.cfg.MaxStorageBytes,
-		MaxReleasesPerApp: s.cfg.MaxReleasesPerApp,
-		GCInterval:        s.cfg.GCInterval,
-		BarkEnabled:       s.cfg.BarkURL != "",
-		WebhookEnabled:    s.cfg.WebhookURL != "",
-		ZSignEnabled:      s.cfg.ZSign.Enabled(),
-		UploadTokenCount:  len(s.cfg.UploadTokens),
-	}
+	acc, accErr := s.store.GetAdminAccount(ctx)
+	hasLocal := accErr == nil && acc != nil
 
 	_ = s.tmpl.ExecuteTemplate(w, "admin.html", map[string]any{
 		"Authenticated":   true,
+		"Session":         sess,
+		"CSRFToken":       sess.CSRFToken,
+		"HasLocalAccount": hasLocal,
+		"TOTPEnabled":     hasLocal && acc.TOTPEnabled,
 		"Apps":            apps,
 		"Releases":        rows,
 		"Groups":          groupRows,
@@ -173,7 +198,7 @@ func (s *Server) handleAdminIndex(w http.ResponseWriter, r *http.Request) {
 		"UsedBytes":       usedBytes,
 		"MaxStorageBytes": s.cfg.MaxStorageBytes,
 		"UsagePct":        usagePct,
-		"Runtime":         runtimeInfo,
+		"Runtime":         s.buildRuntimeInfo(),
 		"AppFilter":       appFilter,
 		"AppFilterInList": appFilterInList,
 		"KindFilter":      string(kindFilter),
@@ -209,47 +234,10 @@ func adminRedirectURL(r *http.Request, msg string) string {
 	return "/admin"
 }
 
-func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseForm(); err != nil {
-		http.Redirect(w, r, "/admin?err=invalid+form", http.StatusSeeOther)
-		return
-	}
-	token := strings.TrimSpace(r.FormValue("token"))
-	if !s.isAdminToken(token) {
-		http.Redirect(w, r, "/admin?err=invalid+token", http.StatusSeeOther)
-		return
-	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     "droplane_admin",
-		Value:    s.adminSessionCookieValue(),
-		Path:     "/admin",
-		HttpOnly: true,
-		Secure:   strings.HasPrefix(s.cfg.BaseURL, "https://"),
-		SameSite: http.SameSiteStrictMode,
-		MaxAge:   7 * 24 * 3600,
-	})
-	http.Redirect(w, r, "/admin", http.StatusSeeOther)
-}
-
-func (s *Server) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     "droplane_admin",
-		Value:    "",
-		Path:     "/admin",
-		HttpOnly: true,
-		Secure:   strings.HasPrefix(s.cfg.BaseURL, "https://"),
-		SameSite: http.SameSiteStrictMode,
-		MaxAge:   -1,
-	})
-	http.Redirect(w, r, "/admin", http.StatusSeeOther)
-}
-
 func (s *Server) handleAdminRevoke(w http.ResponseWriter, r *http.Request) {
-	if !s.isAdminSession(r) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if _, ok := s.requireAdminPost(w, r); !ok {
 		return
 	}
-	_ = r.ParseForm()
 	token, ok := model.NormalizeToken(r.PathValue("token"))
 	if !ok {
 		http.Redirect(w, r, adminRedirectURL(r, "无效的产物 Token"), http.StatusSeeOther)
@@ -265,12 +253,7 @@ func (s *Server) handleAdminRevoke(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminRevokeBatch(w http.ResponseWriter, r *http.Request) {
-	if !s.isAdminSession(r) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-	if err := r.ParseForm(); err != nil {
-		http.Redirect(w, r, adminRedirectURL(r, "请求表单无效"), http.StatusSeeOther)
+	if _, ok := s.requireAdminPost(w, r); !ok {
 		return
 	}
 	tokens := r.Form["tokens"]
@@ -283,12 +266,7 @@ func (s *Server) handleAdminRevokeBatch(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleAdminPrune(w http.ResponseWriter, r *http.Request) {
-	if !s.isAdminSession(r) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-	if err := r.ParseForm(); err != nil {
-		http.Redirect(w, r, adminRedirectURL(r, "请求表单无效"), http.StatusSeeOther)
+	if _, ok := s.requireAdminPost(w, r); !ok {
 		return
 	}
 	appSlug := strings.TrimSpace(r.FormValue("app"))
@@ -314,11 +292,9 @@ func (s *Server) handleAdminPrune(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminRevokeGroup(w http.ResponseWriter, r *http.Request) {
-	if !s.isAdminSession(r) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if _, ok := s.requireAdminPost(w, r); !ok {
 		return
 	}
-	_ = r.ParseForm()
 	token, ok := model.NormalizeToken(r.PathValue("token"))
 	if !ok {
 		http.Redirect(w, r, adminRedirectURL(r, "无效的发布组 Token"), http.StatusSeeOther)
@@ -338,21 +314,17 @@ func (s *Server) handleAdminRevokeGroup(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleAdminGC(w http.ResponseWriter, r *http.Request) {
-	if !s.isAdminSession(r) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if _, ok := s.requireAdminPost(w, r); !ok {
 		return
 	}
-	_ = r.ParseForm()
 	purged, reclaimed, _ := s.RunGC(r.Context())
 	http.Redirect(w, r, adminRedirectURL(r, fmt.Sprintf("磁盘 GC 完成：清理 %d 个过期/孤儿目录（释放 %s）", purged, formatBytes(reclaimed))), http.StatusSeeOther)
 }
 
 func (s *Server) handleAdminPurgeClosed(w http.ResponseWriter, r *http.Request) {
-	if !s.isAdminSession(r) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if _, ok := s.requireAdminPost(w, r); !ok {
 		return
 	}
-	_ = r.ParseForm()
 	filesPurged, reclaimed, delRel, delGrp, err := s.PurgeClosedRecords(r.Context())
 	if err != nil {
 		http.Redirect(w, r, adminRedirectURL(r, "清空失效记录失败"), http.StatusSeeOther)

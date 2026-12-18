@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow, noarchive">
+  <title>安全与鉴权 · Droplane Console</title>
+  <link rel="stylesheet" href="{{staticCSS}}">
+</head>
+<body>
+  <div class="wrap-wide">
+    <div class="brand-bar">
+      <div style="display:flex; align-items:center; flex-wrap:wrap; gap:8px;">
+        <div class="brand-mark">
+          <span class="brand-glyph"></span>
+          <span>Droplane</span>
+          <span class="brand-sep">/</span>
+          <span class="brand-env">Console</span>
+        </div>
+        <nav class="nav-tabs" aria-label="控制台导航">
+          <a class="nav-tab" href="/admin">部署总览</a>
+          <a class="nav-tab is-active" href="/admin/security">安全与鉴权</a>
+        </nav>
+      </div>
+      <div class="brand-meta">
+        <span class="badge">{{.Session.DisplayName}} · {{authMethodLabel .Session.AuthMethod}}</span>
+        <span class="mono">{{.Runtime.Version}}{{if and .Runtime.Commit (ne .Runtime.Commit .Runtime.Version)}} ({{shortSHA .Runtime.Commit}}){{end}}</span>
+        <form method="post" action="/admin/logout" style="margin:0;">
+          <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
+          <button type="submit" class="btn btn-ghost btn-sm">退出</button>
+        </form>
+      </div>
+    </div>
+
+    {{if .Notice}}
+      <div class="notice-bar">
+        <span>{{.Notice}}</span>
+        <a class="notice-close" href="/admin/security">关闭提示</a>
+      </div>
+    {{end}}
+    {{if .Error}}
+      <div class="error-bar">{{.Error}}</div>
+    {{end}}
+
+    <!-- One-time Recovery Codes Flash -->
+    {{if .NewRecoveryCodes}}
+    <section class="panel" style="border-color: var(--text);">
+      <div class="panel-head">
+        <h2 class="panel-title">一次性备用恢复码（仅展示本次）</h2>
+        <button type="button" class="btn btn-secondary btn-xs" onclick="copyRecoveryCodes(this)">复制全部恢复码</button>
+      </div>
+      <div class="panel-body">
+        <p class="subtitle" style="margin: 0 0 10px;">
+          当手机验证器丢失时，每个恢复码可在 2FA 登录页使用一次。刷新页面后将不再显示明文，请立即存入密码管理器。
+        </p>
+        <div id="recovery-codes-grid" class="recovery-grid">
+          {{range .NewRecoveryCodes}}
+            <div class="recovery-code">{{.}}</div>
+          {{end}}
+        </div>
+      </div>
+    </section>
+    {{end}}
+
+    <!-- Auth Status Strip -->
+    <div class="stats-grid" style="grid-template-columns: repeat(4, minmax(0, 1fr));">
+      <div class="stat-card">
+        <div class="meta-label">独立管理员账号</div>
+        <div class="stat-num" style="font-size: 18px;">
+          <span class="status-pill">
+            <span class="status-dot {{if .HasLocalAccount}}is-active{{else}}is-expired{{end}}"></span>
+            {{if .HasLocalAccount}}{{.Account.Username}}{{else}}未配置{{end}}
+          </span>
+        </div>
+        <div class="stat-sub">PBKDF2-HMAC-SHA256 (600k)</div>
+      </div>
+      <div class="stat-card">
+        <div class="meta-label">TOTP 两步验证 (2FA)</div>
+        <div class="stat-num" style="font-size: 18px;">
+          <span class="status-pill">
+            <span class="status-dot {{if and .HasLocalAccount .Account.TOTPEnabled}}is-active{{else}}is-expired{{end}}"></span>
+            {{if and .HasLocalAccount .Account.TOTPEnabled}}已开启{{else}}未开启{{end}}
+          </span>
+        </div>
+        <div class="stat-sub">{{if and .HasLocalAccount .Account.TOTPEnabled}}剩余 {{.RecoveryCount}} 个一次性恢复码{{else}}兼容 Apple 密码 / 1Password / OTP{{end}}</div>
+      </div>
+      <div class="stat-card">
+        <div class="meta-label">OIDC 单点登录</div>
+        <div class="stat-num" style="font-size: 18px;">
+          <span class="status-pill">
+            <span class="status-dot {{if .OIDCEnabled}}is-active{{else}}is-expired{{end}}"></span>
+            {{if .OIDCEnabled}}{{.OIDC.Label}}{{else}}未接入{{end}}
+          </span>
+        </div>
+        <div class="stat-sub">{{if .OIDCEnabled}}PKCE S256 · JWKS 验签{{else}}支持 authentik / Authelia / Keycloak{{end}}</div>
+      </div>
+      <div class="stat-card">
+        <div class="meta-label">管理员令牌网页登录</div>
+        <div class="stat-num" style="font-size: 18px;">
+          <span class="status-pill">
+            <span class="status-dot {{if .TokenLoginAllowed}}is-active{{else}}is-revoked{{end}}"></span>
+            {{if .TokenLoginAllowed}}已允许{{else}}已禁用{{end}}
+          </span>
+        </div>
+        <div class="stat-sub">CLI 与 REST API 始终使用 Token</div>
+      </div>
+    </div>
+
+    <!-- Account & 2FA Management -->
+    <div class="security-grid">
+      <section class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">独立管理员账号</h2>
+          <span class="panel-sub">{{if .HasLocalAccount}}更新用户名或轮换密码{{else}}创建与 API Token 隔离的独立网页账号{{end}}</span>
+        </div>
+        <div class="panel-body">
+          <form method="post" action="/admin/security/account">
+            <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
+            <div class="field">
+              <label class="field-label" for="acc-username">用户名</label>
+              <input id="acc-username" type="text" name="username" value="{{if .HasLocalAccount}}{{.Account.Username}}{{else}}admin{{end}}" autocomplete="username" required>
+            </div>
+            {{if .RequireCurrentPassword}}
+            <div class="field">
+              <label class="field-label" for="acc-cur">当前密码</label>
+              <input id="acc-cur" type="password" name="current_password" autocomplete="current-password" required>
+            </div>
+            {{end}}
+            <div class="field">
+              <label class="field-label" for="acc-new">新密码（至少 10 位）</label>
+              <input id="acc-new" type="password" name="new_password" minlength="10" autocomplete="new-password" placeholder="建议使用随机强密码" required>
+            </div>
+            <div class="field">
+              <label class="field-label" for="acc-confirm">确认新密码</label>
+              <input id="acc-confirm" type="password" name="confirm_password" minlength="10" autocomplete="new-password" required>
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm">
+              {{if .HasLocalAccount}}保存并下线其他设备{{else}}创建独立管理员账号{{end}}
+            </button>
+          </form>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">TOTP 两步验证（2FA）</h2>
+          <span class="panel-sub">RFC 6238 · 30s 动态码 + 8 个一次性恢复码</span>
+        </div>
+        <div class="panel-body">
+          {{if not .HasLocalAccount}}
+            <p class="subtitle" style="margin: 0;">请先在左侧创建独立管理员账号与密码，之后即可扫码绑定 TOTP 两步验证。</p>
+          {{else if .Account.TOTPEnabled}}
+            <p class="subtitle" style="margin: 0 0 14px; color: var(--text-secondary);">
+              已为账号 <strong>{{.Account.Username}}</strong> 启用 TOTP 两步验证（含防重放保护）。当前剩余 <strong>{{.RecoveryCount}}</strong> 个一次性备用恢复码。
+            </p>
+            <div class="policy-row">
+              <div>
+                <div class="cell-primary">重新生成 8 个恢复码</div>
+                <div class="cell-secondary">旧恢复码将立即失效，需验证当前动态码。</div>
+              </div>
+              <form method="post" action="/admin/security/2fa/recovery" class="inline-form-row" style="margin:0;">
+                <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
+                <input type="text" name="code" class="input-sm mono" placeholder="6 位动态码" style="width: 112px;" required>
+                <button type="submit" class="btn btn-secondary btn-sm">重新生成</button>
+              </form>
+            </div>
+            <div class="policy-row">
+              <div>
+                <div class="cell-primary">停用 TOTP 两步验证</div>
+                <div class="cell-secondary">需输入当前 6 位动态码或 8 位恢复码确认。</div>
+              </div>
+              <form method="post" action="/admin/security/2fa/disable" class="inline-form-row" style="margin:0;" onsubmit="return confirm('确认停用 TOTP 两步验证？');">
+                <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
+                <input type="text" name="code" class="input-sm mono" placeholder="动态码/恢复码" style="width: 120px;" required>
+                <button type="submit" class="btn btn-danger btn-sm">停用 2FA</button>
+              </form>
+            </div>
+          {{else if .PendingTOTPSecret}}
+            <div class="totp-setup">
+              <div class="totp-qr">{{.PendingTOTPQR}}</div>
+              <div style="flex: 1; min-width: 210px;">
+                <div class="cell-primary">1. 使用验证器扫描二维码</div>
+                <div class="cell-secondary">支持 Apple 密码、1Password、Bitwarden、Google Authenticator 等标准 TOTP 应用。</div>
+                <div class="secret-box">{{.PendingTOTPPretty}}</div>
+                <div class="cell-secondary">如不便扫码，可手动输入上方 Base32 密钥（SHA1 · 6 位 · 30 秒）。</div>
+              </div>
+            </div>
+            <form method="post" action="/admin/security/2fa/confirm">
+              <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
+              <div class="field">
+                <label class="field-label" for="confirm-totp">2. 输入验证器当前显示的 6 位动态码完成激活</label>
+                <div class="inline-form-row">
+                  <input id="confirm-totp" type="text" name="code" class="mono" inputmode="numeric" autocomplete="one-time-code" placeholder="000000" style="width: 150px; letter-spacing: 0.16em;" required>
+                  <button type="submit" class="btn btn-primary btn-sm">校验并启用 2FA</button>
+                </div>
+              </div>
+            </form>
+          {{else}}
+            <p class="subtitle" style="margin: 0 0 14px; color: var(--text-secondary);">
+              启用后，每次使用本地账号密码登录管理台均需校验 6 位 TOTP 动态码，同时自动生成 8 个一次性应急恢复码。
+            </p>
+            <form method="post" action="/admin/security/2fa/begin" style="margin:0;">
+              <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
+              <button type="submit" class="btn btn-primary btn-sm">开始配置 2FA</button>
+            </form>
+          {{end}}
+        </div>
+      </section>
+    </div>
+
+    <!-- Login Policy & OIDC Integration -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">登录策略与 OIDC 单点登录（authentik 等）</h2>
+        <span class="panel-sub">服务端校验 PKCE S256 + JWKS 签名，支持 groups / email / subject 白名单</span>
+      </div>
+      <div class="panel-body">
+        <div class="policy-row">
+          <div>
+            <div class="cell-primary">管理员令牌（<code>DROPLANE_ADMIN_TOKEN</code>）网页登录开关</div>
+            <div class="cell-secondary">
+              {{if .TokenLoginEnvForced}}
+                当前由环境变量 <code>DROPLANE_ADMIN_ALLOW_TOKEN_LOGIN</code> 强制锁定。
+              {{else if .TokenLoginAllowed}}
+                启用独立账号 + 2FA 或接入 OIDC 后，建议关闭网页端令牌登录，仅将 Token 保留给 CLI 与 CI/API。
+              {{else}}
+                已关闭网页端令牌登录；仅允许通过独立账号或 OIDC 登录 <code>/admin</code>。紧急恢复可执行 <code>droplane admin reset-2fa</code> 或设置环境变量。
+              {{end}}
+            </div>
+          </div>
+          {{if not .TokenLoginEnvForced}}
+            <form method="post" action="/admin/security/token-login" style="margin:0;">
+              <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
+              {{if .TokenLoginAllowed}}
+                <input type="hidden" name="allow" value="0">
+                <button type="submit" class="btn btn-danger btn-sm" {{if not .CanDisableTokenLogin}}disabled title="请先配置独立账号或 OIDC"{{end}}>禁用令牌网页登录</button>
+              {{else}}
+                <input type="hidden" name="allow" value="1">
+                <button type="submit" class="btn btn-secondary btn-sm">重新允许令牌登录</button>
+              {{end}}
+            </form>
+          {{end}}
+        </div>
+
+        <div class="meta-grid" style="margin-top: 14px;">
+          <div class="meta-item">
+            <div class="meta-label">OIDC 回调地址 (Redirect URI)</div>
+            <div class="meta-val mono">{{.OIDCRedirectURL}}</div>
+          </div>
+          <div class="meta-item">
+            <div class="meta-label">OIDC 状态 / 提供方</div>
+            <div class="meta-val">{{if .OIDCEnabled}}已启用 · {{.OIDC.Label}}{{if .OIDC.AutoRedirect}}（自动跳转 SSO）{{end}}{{else}}未配置（通过环境变量接入）{{end}}</div>
+          </div>
+          {{if .OIDCEnabled}}
+          <div class="meta-item">
+            <div class="meta-label">Issuer URL</div>
+            <div class="meta-val mono">{{.OIDC.Issuer}}</div>
+          </div>
+          <div class="meta-item">
+            <div class="meta-label">Client ID / Scopes</div>
+            <div class="meta-val mono">{{.OIDC.ClientID}} · {{join .OIDC.EffectiveScopes " "}}</div>
+          </div>
+          <div class="meta-item" style="grid-column: 1 / -1;">
+            <div class="meta-label">授权白名单策略</div>
+            <div class="meta-val">
+              {{if .OIDC.HasAllowlist}}
+                {{if .OIDC.AllowedGroups}}允许分组：<span class="mono">{{join .OIDC.AllowedGroups ", "}}</span>{{end}}
+                {{if .OIDC.AllowedEmails}} · 允许邮箱：<span class="mono">{{join .OIDC.AllowedEmails ", "}}</span>{{end}}
+                {{if .OIDC.AllowedSubjects}} · 允许账号：<span class="mono">{{join .OIDC.AllowedSubjects ", "}}</span>{{end}}
+              {{else}}
+                未设置服务端白名单 — 信任 IdP（如 authentik Application Policy Bindings）的访问授权策略。
+              {{end}}
+            </div>
+          </div>
+          {{else}}
+          <div class="meta-item" style="grid-column: 1 / -1;">
+            <div class="meta-label">自部署接入示例（authentik / Authelia / Keycloak）</div>
+            <div class="meta-val mono" style="font-size: 12px; color: var(--text-secondary); line-height: 1.7;">
+              DROPLANE_OIDC_ISSUER=https://auth.example.com/application/o/droplane/<br>
+              DROPLANE_OIDC_CLIENT_ID=&lt;client_id&gt;<br>
+              DROPLANE_OIDC_CLIENT_SECRET=&lt;client_secret&gt;<br>
+              DROPLANE_OIDC_DISPLAY_NAME=authentik<br>
+              DROPLANE_OIDC_ALLOWED_GROUPS=droplane-admins
+            </div>
+          </div>
+          {{end}}
+        </div>
+      </div>
+    </section>
+
+    <!-- Active Sessions -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">活跃管理会话 <span class="badge">{{len .Sessions}}</span></h2>
+        <form method="post" action="/admin/security/sessions/revoke-others" style="margin:0;" onsubmit="return confirm('确认强制下线除当前浏览器外的全部管理会话？');">
+          <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
+          <button type="submit" class="btn btn-danger btn-xs">下线其他全部设备</button>
+        </form>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>身份</th>
+              <th>认证方式</th>
+              <th>来源 IP</th>
+              <th>客户端</th>
+              <th>最近活跃 / 到期</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{range .Sessions}}
+            <tr>
+              <td>
+                <div class="cell-primary">
+                  {{.DisplayName}}
+                  {{if .IsCurrent}}<span class="badge badge-solid" style="margin-left: 4px;">当前会话</span>{{end}}
+                </div>
+                <div class="cell-secondary mono">{{.Subject}} · {{.ShortID}}</div>
+              </td>
+              <td><span class="badge">{{authMethodLabel .AuthMethod}}</span></td>
+              <td class="mono">{{if .RemoteIP}}{{.RemoteIP}}{{else}}-{{end}}</td>
+              <td class="cell-note" style="max-width: 260px;">{{if .UserAgent}}{{truncate .UserAgent 64}}{{else}}-{{end}}</td>
+              <td class="num" style="white-space:nowrap;">
+                <div>{{formatTime .LastSeenAt}}</div>
+                <div class="cell-secondary">至 {{formatTime .ExpiresAt}}</div>
+              </td>
+              <td>
+                <form method="post" action="/admin/security/sessions/revoke" style="margin:0;">
+                  <input type="hidden" name="_csrf" value="{{$.CSRFToken}}">
+                  <input type="hidden" name="token_hash" value="{{.TokenHash}}">
+                  <button type="submit" class="btn btn-danger btn-xs">{{if .IsCurrent}}退出{{else}}下线{{end}}</button>
+                </form>
+              </td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <div class="footer">Droplane Console · {{.Runtime.Version}}{{if and .Runtime.Commit (ne .Runtime.Commit .Runtime.Version)}} ({{shortSHA .Runtime.Commit}}){{end}}</div>
+  </div>
+
+  <script>
+    function copyRecoveryCodes(btn) {
+      var items = Array.prototype.slice.call(document.querySelectorAll("#recovery-codes-grid .recovery-code"));
+      var text = items.map(function(el) { return el.textContent.trim(); }).join("\n");
+      if (navigator.clipboard && navigator.clipboard.writeText && text) {
+        navigator.clipboard.writeText(text).then(function() {
+          var orig = btn.textContent;
+          btn.textContent = "已复制全部恢复码";
+          setTimeout(function() { btn.textContent = orig; }, 1800);
+        });
+      }
+    }
+  </script>
+</body>
+</html>

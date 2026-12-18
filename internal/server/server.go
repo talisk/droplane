@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -17,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/talisk/droplane/internal/auth"
 	"github.com/talisk/droplane/internal/model"
 	"github.com/talisk/droplane/internal/notify"
 	"github.com/talisk/droplane/internal/server/ui"
@@ -25,14 +25,17 @@ import (
 
 // Server serves the Droplane acceptance hub, public preview routes, REST API, and Admin UI.
 type Server struct {
-	cfg       Config
-	store     *store.Store
-	notifier  *notify.Client
-	mux       *http.ServeMux
-	tmpl      *template.Template
-	now       func() time.Time
-	startedAt time.Time
-	stopGC    chan struct{}
+	cfg          Config
+	store        *store.Store
+	notifier     *notify.Client
+	oidc         *auth.OIDCClient
+	loginLimiter *auth.LoginLimiter
+	pwSem        chan struct{} // bounds concurrent PBKDF2 verifications
+	mux          *http.ServeMux
+	tmpl         *template.Template
+	now          func() time.Time
+	startedAt    time.Time
+	stopGC       chan struct{}
 }
 
 // StorageReport summarizes actual disk footprint and reclaimable directories.
@@ -51,6 +54,22 @@ func New(cfg Config) (*Server, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	if cfg.AdminSessionTTL <= 0 {
+		cfg.AdminSessionTTL = 7 * 24 * time.Hour
+	}
+	if cfg.OIDC.Enabled() && strings.TrimSpace(cfg.OIDC.RedirectURL) == "" {
+		cfg.OIDC.RedirectURL = cfg.BaseURL + "/admin/auth/oidc/callback"
+	}
+
+	var oidcClient *auth.OIDCClient
+	if cfg.OIDC.Enabled() {
+		var err error
+		oidcClient, err = auth.NewOIDCClient(cfg.OIDC)
+		if err != nil {
+			return nil, fmt.Errorf("init oidc client: %w", err)
+		}
+	}
+
 	for _, sub := range []string{"", "artifacts", "tmp"} {
 		if err := os.MkdirAll(filepath.Join(cfg.DataDir, sub), 0o750); err != nil {
 			return nil, fmt.Errorf("prepare data dir: %w", err)
@@ -88,6 +107,22 @@ func New(cfg Config) (*Server, error) {
 			}
 			return string(r[:max]) + "…"
 		},
+		"authMethodLabel": func(m string) string {
+			switch m {
+			case "password+2fa":
+				return "密码 + 2FA"
+			case "password+recovery":
+				return "密码 + 恢复码"
+			case "password":
+				return "本地密码"
+			case "oidc":
+				return "OIDC SSO"
+			case "token":
+				return "管理员令牌"
+			default:
+				return m
+			}
+		},
 		"formatTime": func(t time.Time) string {
 			return t.UTC().Format("2006-01-02 15:04 UTC")
 		},
@@ -119,12 +154,21 @@ func New(cfg Config) (*Server, error) {
 			WebhookURL: cfg.WebhookURL,
 			BarkURL:    cfg.BarkURL,
 		},
-		mux:       http.NewServeMux(),
-		tmpl:      tmpl,
-		now:       func() time.Time { return time.Now().UTC() },
-		startedAt: time.Now().UTC(),
-		stopGC:    make(chan struct{}),
+		oidc:         oidcClient,
+		loginLimiter: auth.NewLoginLimiter(10, 15*time.Minute),
+		pwSem:        make(chan struct{}, 4),
+		mux:          http.NewServeMux(),
+		tmpl:         tmpl,
+		now:          func() time.Time { return time.Now().UTC() },
+		startedAt:    time.Now().UTC(),
+		stopGC:       make(chan struct{}),
 	}
+	if err := s.bootstrapAdminAccount(context.Background()); err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	// Never retain bootstrap plaintext password in memory after hashing into SQLite.
+	s.cfg.AdminPassword = ""
 	s.registerRoutes()
 	return s, nil
 }
@@ -199,6 +243,8 @@ func (s *Server) RunGC(ctx context.Context) (purged int, reclaimed int64, err er
 			}
 		}
 	}
+	// Clean expired server-side admin sessions.
+	_, _ = s.store.PurgeExpiredAdminSessions(ctx, s.now())
 	return purged, reclaimed, nil
 }
 
@@ -335,11 +381,24 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/prune", s.handleAPIPrune)
 	s.mux.HandleFunc("POST /api/v1/purge-closed", s.handleAPIPurgeClosed)
 
-	// Private Admin UI.
+	// Private Admin UI & Auth (Standalone + 2FA + OIDC + Security Console).
 	s.mux.HandleFunc("GET /admin", s.handleAdminIndex)
 	s.mux.HandleFunc("GET /admin/", s.handleAdminIndex)
 	s.mux.HandleFunc("POST /admin/login", s.handleAdminLogin)
+	s.mux.HandleFunc("GET /admin/login/2fa", s.handleAdmin2FAPage)
+	s.mux.HandleFunc("POST /admin/login/2fa", s.handleAdmin2FAVerify)
+	s.mux.HandleFunc("GET /admin/auth/oidc/login", s.handleAdminOIDCLogin)
+	s.mux.HandleFunc("GET /admin/auth/oidc/callback", s.handleAdminOIDCCallback)
 	s.mux.HandleFunc("POST /admin/logout", s.handleAdminLogout)
+	s.mux.HandleFunc("GET /admin/security", s.handleAdminSecurityPage)
+	s.mux.HandleFunc("POST /admin/security/account", s.handleAdminUpdateAccount)
+	s.mux.HandleFunc("POST /admin/security/2fa/begin", s.handleAdmin2FABegin)
+	s.mux.HandleFunc("POST /admin/security/2fa/confirm", s.handleAdmin2FAConfirm)
+	s.mux.HandleFunc("POST /admin/security/2fa/recovery", s.handleAdmin2FARecovery)
+	s.mux.HandleFunc("POST /admin/security/2fa/disable", s.handleAdmin2FADisable)
+	s.mux.HandleFunc("POST /admin/security/token-login", s.handleAdminToggleTokenLogin)
+	s.mux.HandleFunc("POST /admin/security/sessions/revoke", s.handleAdminRevokeSession)
+	s.mux.HandleFunc("POST /admin/security/sessions/revoke-others", s.handleAdminRevokeOtherSessions)
 	s.mux.HandleFunc("POST /admin/revoke/{token}", s.handleAdminRevoke)
 	s.mux.HandleFunc("POST /admin/revoke-batch", s.handleAdminRevokeBatch)
 	s.mux.HandleFunc("POST /admin/prune", s.handleAdminPrune)
@@ -430,21 +489,6 @@ func extractBearer(r *http.Request) string {
 		return tok
 	}
 	return ""
-}
-
-func (s *Server) adminSessionCookieValue() string {
-	mac := hmac.New(sha256.New, []byte(s.cfg.AdminToken))
-	mac.Write([]byte("droplane-admin-session-v1"))
-	return hex.EncodeToString(mac.Sum(nil))
-}
-
-func (s *Server) isAdminSession(r *http.Request) bool {
-	c, err := r.Cookie("droplane_admin")
-	if err != nil {
-		return false
-	}
-	expected := s.adminSessionCookieValue()
-	return subtle.ConstantTimeCompare([]byte(c.Value), []byte(expected)) == 1
 }
 
 func (s *Server) buildResponse(r *model.Release) model.ReleaseResponse {

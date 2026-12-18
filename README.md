@@ -88,6 +88,18 @@ droplane stats
 
 ---
 
+## Admin Console Auth, 2FA & Self-Hosted OIDC (authentik)
+
+The `/admin` console provides full app/release inventory, storage & orphan auditing, retention-based pruning, batch revocation, and dedicated security management (`/admin/security`):
+
+- **Standalone Auth + TOTP 2FA**: Create an independent admin username & PBKDF2-HMAC-SHA256 (600k) password, enroll RFC 6238 TOTP 2FA with replay protection and 8 one-time recovery codes, manage active sessions, and disable raw `DROPLANE_ADMIN_TOKEN` web login (while keeping CLI/API tokens untouched).
+- **Self-Hosted OIDC SSO**: Native OIDC Authorization Code + PKCE (`S256`) + JWKS (`RS256`/`PS256`/`ES256`) verification + `groups`/`email`/`subject` allowlists for **authentik**, Authelia, Keycloak, Pocket ID, etc. Register `<DROPLANE_BASE_URL>/admin/auth/oidc/callback` and set `DROPLANE_OIDC_ISSUER` + `DROPLANE_OIDC_CLIENT_ID` (+ `DROPLANE_OIDC_CLIENT_SECRET`).
+- **Offline Recovery CLI**: `droplane admin hash-password`, `droplane admin reset-password`, and `droplane admin reset-2fa`.
+
+Full step-by-step setup guide: [deploy/oidc-authentik.md](deploy/oidc-authentik.md).
+
+---
+
 ## License
 
 MIT License — see [LICENSE](LICENSE). Built clean-room in Go using only MIT/BSD/Apache-2.0 dependencies.

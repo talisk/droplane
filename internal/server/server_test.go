@@ -3,14 +3,21 @@ package server
 import (
 	"archive/zip"
 	"bytes"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"io"
+	"math/big"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,6 +25,7 @@ import (
 
 	"howett.net/plist"
 
+	"github.com/talisk/droplane/internal/auth"
 	"github.com/talisk/droplane/internal/model"
 )
 
@@ -693,6 +701,17 @@ func TestAdminConsoleInventoryAndCleanupFlows(t *testing.T) {
 			t.Fatalf("admin dashboard missing %q", want)
 		}
 	}
+	csrf := extractCSRF(t, body)
+
+	// Missing CSRF token on authenticated POST must be rejected with 403.
+	badPrune := httptest.NewRequest(http.MethodPost, "/admin/prune", strings.NewReader("app=alpha&keep=1"))
+	badPrune.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badPrune.AddCookie(adminCookie)
+	badRec := httptest.NewRecorder()
+	srv.ServeHTTP(badRec, badPrune)
+	if badRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on missing CSRF token, got %d", badRec.Code)
+	}
 
 	// Keyword search filters releases cleanly
 	searchReq := httptest.NewRequest(http.MethodGet, "/admin?q=v2-special-keyword", nil)
@@ -704,7 +723,7 @@ func TestAdminConsoleInventoryAndCleanupFlows(t *testing.T) {
 	}
 
 	// Per-app Prune (alpha, keep=1) -> revokes a1 & a2, keeps a3 (web) and aAnd (android), keeps beta untouched.
-	pruneForm := url.Values{"app": {"alpha"}, "keep": {"1"}}
+	pruneForm := url.Values{"_csrf": {csrf}, "app": {"alpha"}, "keep": {"1"}}
 	pruneReq := httptest.NewRequest(http.MethodPost, "/admin/prune", strings.NewReader(pruneForm.Encode()))
 	pruneReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	pruneReq.AddCookie(adminCookie)
@@ -727,7 +746,7 @@ func TestAdminConsoleInventoryAndCleanupFlows(t *testing.T) {
 	}
 
 	// Batch revoke beta releases
-	batchForm := url.Values{"tokens": {b1.Token, b2.Token}}
+	batchForm := url.Values{"_csrf": {csrf}, "tokens": {b1.Token, b2.Token}}
 	batchReq := httptest.NewRequest(http.MethodPost, "/admin/revoke-batch", strings.NewReader(batchForm.Encode()))
 	batchReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	batchReq.AddCookie(adminCookie)
@@ -744,7 +763,7 @@ func TestAdminConsoleInventoryAndCleanupFlows(t *testing.T) {
 	}
 
 	// Admin group cascade revoke (revoke_releases=1) removes group and its active children a3 & aAnd.
-	grpRevForm := url.Values{"revoke_releases": {"1"}}
+	grpRevForm := url.Values{"_csrf": {csrf}, "revoke_releases": {"1"}}
 	grpRevReq := httptest.NewRequest(http.MethodPost, "/admin/groups/revoke/"+grp.Token, strings.NewReader(grpRevForm.Encode()))
 	grpRevReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	grpRevReq.AddCookie(adminCookie)
@@ -767,7 +786,9 @@ func TestAdminConsoleInventoryAndCleanupFlows(t *testing.T) {
 	}
 
 	// Admin purge-closed removes orphan directory and all closed DB rows (releases + groups).
-	purgeReq := httptest.NewRequest(http.MethodPost, "/admin/purge-closed", nil)
+	purgeForm := url.Values{"_csrf": {csrf}}
+	purgeReq := httptest.NewRequest(http.MethodPost, "/admin/purge-closed", strings.NewReader(purgeForm.Encode()))
+	purgeReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	purgeReq.AddCookie(adminCookie)
 	purgeRec := httptest.NewRecorder()
 	srv.ServeHTTP(purgeRec, purgeReq)
@@ -802,6 +823,290 @@ func TestAdminConsoleInventoryAndCleanupFlows(t *testing.T) {
 	srv.ServeHTTP(apiPurgeRec, apiPurge)
 	if apiPurgeRec.Code != http.StatusOK || !strings.Contains(apiPurgeRec.Body.String(), `"deleted_releases":1`) {
 		t.Fatalf("unexpected /api/v1/purge-closed response: %d %s", apiPurgeRec.Code, apiPurgeRec.Body.String())
+	}
+}
+
+func extractCSRF(t *testing.T, html string) string {
+	t.Helper()
+	re := regexp.MustCompile(`name="_csrf"\s+value="([^"]+)"`)
+	m := re.FindStringSubmatch(html)
+	if len(m) < 2 {
+		t.Fatalf("failed to find _csrf input in html")
+	}
+	return m[1]
+}
+
+func findCookie(cookies []*http.Cookie, name string) *http.Cookie {
+	for _, c := range cookies {
+		if c.Name == name && c.MaxAge >= 0 && c.Value != "" {
+			return c
+		}
+	}
+	return nil
+}
+
+func TestAdminStandaloneAuth2FAAndOIDCFlows(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		idpSrv     *httptest.Server
+		lastNonce  string
+		idpGroups  = []string{"droplane-admins"}
+		nowRef     *time.Time
+	)
+	idpSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/application/o/droplane/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                 idpSrv.URL + "/application/o/droplane/",
+				"authorization_endpoint": idpSrv.URL + "/application/o/authorize/",
+				"token_endpoint":         idpSrv.URL + "/application/o/token/",
+				"userinfo_endpoint":      idpSrv.URL + "/application/o/userinfo/",
+				"jwks_uri":               idpSrv.URL + "/application/o/droplane/jwks/",
+			})
+		case "/application/o/droplane/jwks/":
+			eBuf := big.NewInt(int64(rsaKey.PublicKey.E)).Bytes()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]any{{
+					"kty": "RSA", "use": "sig", "kid": "ak-key-1", "alg": "RS256",
+					"n": base64.RawURLEncoding.EncodeToString(rsaKey.PublicKey.N.Bytes()),
+					"e": base64.RawURLEncoding.EncodeToString(eBuf),
+				}},
+			})
+		case "/application/o/token/":
+			_ = r.ParseForm()
+			hdrJSON, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": "ak-key-1"})
+			payJSON, _ := json.Marshal(map[string]any{
+				"iss":                idpSrv.URL + "/application/o/droplane/",
+				"sub":                "ak-user-42",
+				"aud":                "droplane-ak",
+				"exp":                nowRef.Add(15 * time.Minute).Unix(),
+				"iat":                nowRef.Unix(),
+				"nonce":              lastNonce,
+				"preferred_username": "akadmin",
+				"email":              "akadmin@example.com",
+				"email_verified":     true,
+			})
+			input := base64.RawURLEncoding.EncodeToString(hdrJSON) + "." + base64.RawURLEncoding.EncodeToString(payJSON)
+			sum := sha256.Sum256([]byte(input))
+			sig, _ := rsa.SignPKCS1v15(rand.Reader, rsaKey, crypto.SHA256, sum[:])
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "ak-access-token",
+				"id_token":     input + "." + base64.RawURLEncoding.EncodeToString(sig),
+				"token_type":   "Bearer",
+			})
+		case "/application/o/userinfo/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sub":    "ak-user-42",
+				"groups": idpGroups,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer idpSrv.Close()
+
+	srv, now := newTestServer(t, func(c *Config) {
+		c.OIDC = auth.OIDCConfig{
+			Issuer:        idpSrv.URL + "/application/o/droplane/",
+			ClientID:      "droplane-ak",
+			ClientSecret:  "secret-ak",
+			DisplayName:   "authentik",
+			AllowedGroups: []string{"droplane-admins"},
+			HTTPClient:    idpSrv.Client(),
+		}
+	})
+	nowRef = now
+
+	// 1. Initial login via admin token to bootstrap standalone account & 2FA in /admin/security.
+	loginRec := httptest.NewRecorder()
+	loginReq := httptest.NewRequest(http.MethodPost, "/admin/login", strings.NewReader("mode=token&token=admin-secret-token-0123456789"))
+	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	srv.ServeHTTP(loginRec, loginReq)
+	tokCookie := findCookie(loginRec.Result().Cookies(), "droplane_admin")
+	if tokCookie == nil {
+		t.Fatal("expected admin session cookie after token login")
+	}
+
+	secReq := httptest.NewRequest(http.MethodGet, "/admin/security", nil)
+	secReq.AddCookie(tokCookie)
+	secRec := httptest.NewRecorder()
+	srv.ServeHTTP(secRec, secReq)
+	if secRec.Code != http.StatusOK || !strings.Contains(secRec.Body.String(), "authentik") {
+		t.Fatalf("unexpected /admin/security response: %d", secRec.Code)
+	}
+	csrf := extractCSRF(t, secRec.Body.String())
+
+	// 2. Create standalone admin account (username + strong password)
+	accForm := url.Values{
+		"_csrf":            {csrf},
+		"username":         {"opsadmin"},
+		"new_password":     {"SuperStrong!Pass2026"},
+		"confirm_password": {"SuperStrong!Pass2026"},
+	}
+	accReq := httptest.NewRequest(http.MethodPost, "/admin/security/account", strings.NewReader(accForm.Encode()))
+	accReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	accReq.AddCookie(tokCookie)
+	accRec := httptest.NewRecorder()
+	srv.ServeHTTP(accRec, accReq)
+	if accRec.Code != http.StatusSeeOther || !strings.Contains(accRec.Header().Get("Location"), "msg=") {
+		t.Fatalf("account creation failed: %d loc=%s", accRec.Code, accRec.Header().Get("Location"))
+	}
+
+	// 3. Begin 2FA enrollment -> extract secret from sealed cookie -> confirm with live TOTP code -> get recovery codes
+	beginReq := httptest.NewRequest(http.MethodPost, "/admin/security/2fa/begin", strings.NewReader(url.Values{"_csrf": {csrf}}.Encode()))
+	beginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	beginReq.AddCookie(tokCookie)
+	beginRec := httptest.NewRecorder()
+	srv.ServeHTTP(beginRec, beginReq)
+	setupCookie := findCookie(beginRec.Result().Cookies(), "droplane_2fa_setup")
+	if setupCookie == nil {
+		t.Fatal("expected droplane_2fa_setup cookie on 2fa/begin")
+	}
+	var setupPayload pending2FASetup
+	if err := auth.OpenJSON(srv.cfg.AdminToken, "admin-2fa-setup", setupCookie.Value, *now, &setupPayload); err != nil {
+		t.Fatalf("open setup cookie: %v", err)
+	}
+	totpCode, _, err := auth.GenerateTOTPCode(setupPayload.Secret, *now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	confirmForm := url.Values{"_csrf": {csrf}, "code": {totpCode}}
+	confirmReq := httptest.NewRequest(http.MethodPost, "/admin/security/2fa/confirm", strings.NewReader(confirmForm.Encode()))
+	confirmReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	confirmReq.AddCookie(tokCookie)
+	confirmReq.AddCookie(setupCookie)
+	confirmRec := httptest.NewRecorder()
+	srv.ServeHTTP(confirmRec, confirmReq)
+	rcFlashCookie := findCookie(confirmRec.Result().Cookies(), "droplane_rc_flash")
+	if rcFlashCookie == nil {
+		t.Fatalf("expected recovery flash cookie after 2fa confirm, loc=%s", confirmRec.Header().Get("Location"))
+	}
+	// Load /admin/security once with flash cookie to verify one-time recovery codes render cleanly
+	rcPageReq := httptest.NewRequest(http.MethodGet, "/admin/security", nil)
+	rcPageReq.AddCookie(tokCookie)
+	rcPageReq.AddCookie(rcFlashCookie)
+	rcPageRec := httptest.NewRecorder()
+	srv.ServeHTTP(rcPageRec, rcPageReq)
+	rcRe := regexp.MustCompile(`<div class="recovery-code">([A-Z0-9]{4}-[A-Z0-9]{4})</div>`)
+	rcMatches := rcRe.FindAllStringSubmatch(rcPageRec.Body.String(), -1)
+	if len(rcMatches) != 8 {
+		t.Fatalf("expected 8 one-time recovery codes rendered, got %d", len(rcMatches))
+	}
+	recoveryCode0 := rcMatches[0][1]
+
+	// 4. Disable raw admin token web login -> verify token login is blocked while standalone password + 2FA works!
+	disableTokReq := httptest.NewRequest(http.MethodPost, "/admin/security/token-login", strings.NewReader(url.Values{"_csrf": {csrf}, "allow": {"0"}}.Encode()))
+	disableTokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	disableTokReq.AddCookie(tokCookie)
+	disableTokRec := httptest.NewRecorder()
+	srv.ServeHTTP(disableTokRec, disableTokReq)
+	if disableTokRec.Code != http.StatusSeeOther {
+		t.Fatalf("disable token login failed: %d", disableTokRec.Code)
+	}
+
+	blockedTokReq := httptest.NewRequest(http.MethodPost, "/admin/login", strings.NewReader("mode=token&token=admin-secret-token-0123456789"))
+	blockedTokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	blockedTokRec := httptest.NewRecorder()
+	srv.ServeHTTP(blockedTokRec, blockedTokReq)
+	if findCookie(blockedTokRec.Result().Cookies(), "droplane_admin") != nil {
+		t.Fatal("token web login must be rejected when disabled")
+	}
+
+	// 5. Login with standalone username + password -> redirects to /admin/login/2fa with challenge cookie
+	pwReq := httptest.NewRequest(http.MethodPost, "/admin/login", strings.NewReader(url.Values{
+		"mode": {"password"}, "username": {"opsadmin"}, "password": {"SuperStrong!Pass2026"},
+	}.Encode()))
+	pwReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	pwRec := httptest.NewRecorder()
+	srv.ServeHTTP(pwRec, pwReq)
+	if pwRec.Code != http.StatusSeeOther || pwRec.Header().Get("Location") != "/admin/login/2fa" {
+		t.Fatalf("expected redirect to /admin/login/2fa, got %d loc=%s", pwRec.Code, pwRec.Header().Get("Location"))
+	}
+	chCookie := findCookie(pwRec.Result().Cookies(), "droplane_2fa")
+	if chCookie == nil {
+		t.Fatal("expected droplane_2fa challenge cookie")
+	}
+
+	// Replaying the enrollment TOTP step must be rejected!
+	replayReq := httptest.NewRequest(http.MethodPost, "/admin/login/2fa", strings.NewReader(url.Values{"code": {totpCode}}.Encode()))
+	replayReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	replayReq.AddCookie(chCookie)
+	replayRec := httptest.NewRecorder()
+	srv.ServeHTTP(replayRec, replayReq)
+	if findCookie(replayRec.Result().Cookies(), "droplane_admin") != nil {
+		t.Fatal("replayed TOTP code must be rejected")
+	}
+
+	// Advance clock by 30s -> fresh TOTP code succeeds!
+	*now = now.Add(30 * time.Second)
+	freshCode, _, _ := auth.GenerateTOTPCode(setupPayload.Secret, *now)
+	verify2FAReq := httptest.NewRequest(http.MethodPost, "/admin/login/2fa", strings.NewReader(url.Values{"code": {freshCode}}.Encode()))
+	verify2FAReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	verify2FAReq.AddCookie(chCookie)
+	verify2FARec := httptest.NewRecorder()
+	srv.ServeHTTP(verify2FARec, verify2FAReq)
+	pw2FACookie := findCookie(verify2FARec.Result().Cookies(), "droplane_admin")
+	if pw2FACookie == nil {
+		t.Fatalf("expected admin session after valid 2FA code, loc=%s", verify2FARec.Header().Get("Location"))
+	}
+
+	// Verify recovery code also unlocks 2FA (and is consumed one-time)
+	recLoginReq := httptest.NewRequest(http.MethodPost, "/admin/login/2fa", strings.NewReader(url.Values{"code": {recoveryCode0}}.Encode()))
+	recLoginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	recLoginReq.AddCookie(chCookie)
+	recLoginRec := httptest.NewRecorder()
+	srv.ServeHTTP(recLoginRec, recLoginReq)
+	if findCookie(recLoginRec.Result().Cookies(), "droplane_admin") == nil {
+		t.Fatal("expected valid recovery code to complete 2FA login")
+	}
+
+	// 6. Full OIDC PKCE + JWKS callback flow (authentik-style)
+	oidcStartRec := httptest.NewRecorder()
+	srv.ServeHTTP(oidcStartRec, httptest.NewRequest(http.MethodGet, "/admin/auth/oidc/login", nil))
+	if oidcStartRec.Code != http.StatusFound {
+		t.Fatalf("expected 302 from /admin/auth/oidc/login, got %d", oidcStartRec.Code)
+	}
+	oidcStateC := findCookie(oidcStartRec.Result().Cookies(), "droplane_oidc_state")
+	if oidcStateC == nil {
+		t.Fatal("expected droplane_oidc_state cookie")
+	}
+	authLoc, err := url.Parse(oidcStartRec.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateParam := authLoc.Query().Get("state")
+	lastNonce = authLoc.Query().Get("nonce")
+
+	cbReq := httptest.NewRequest(http.MethodGet, "/admin/auth/oidc/callback?code=ak-auth-code&state="+url.QueryEscape(stateParam), nil)
+	cbReq.AddCookie(oidcStateC)
+	cbRec := httptest.NewRecorder()
+	srv.ServeHTTP(cbRec, cbReq)
+	oidcSessCookie := findCookie(cbRec.Result().Cookies(), "droplane_admin")
+	if cbRec.Code != http.StatusSeeOther || oidcSessCookie == nil {
+		t.Fatalf("expected OIDC callback login to succeed, got %d loc=%s", cbRec.Code, cbRec.Header().Get("Location"))
+	}
+
+	// Verify OIDC session appears on /admin with akadmin identity
+	oidcDashReq := httptest.NewRequest(http.MethodGet, "/admin", nil)
+	oidcDashReq.AddCookie(oidcSessCookie)
+	oidcDashRec := httptest.NewRecorder()
+	srv.ServeHTTP(oidcDashRec, oidcDashReq)
+	if oidcDashRec.Code != http.StatusOK || !strings.Contains(oidcDashRec.Body.String(), "akadmin") {
+		t.Fatalf("expected OIDC session dashboard showing akadmin, got %d", oidcDashRec.Code)
+	}
+
+	// 7. Unauthorized OIDC group must be rejected
+	idpGroups = []string{"non-admin-users"}
+	cbDenyReq := httptest.NewRequest(http.MethodGet, "/admin/auth/oidc/callback?code=ak-auth-code-2&state="+url.QueryEscape(stateParam), nil)
+	cbDenyReq.AddCookie(oidcStateC)
+	cbDenyRec := httptest.NewRecorder()
+	srv.ServeHTTP(cbDenyRec, cbDenyReq)
+	if findCookie(cbDenyRec.Result().Cookies(), "droplane_admin") != nil {
+		t.Fatal("expected unauthorized OIDC group to be denied session")
 	}
 }
 

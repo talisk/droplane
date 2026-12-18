@@ -17,31 +17,84 @@
         <span class="brand-sep">/</span>
         <span class="brand-env">Console</span>
       </div>
-      <p class="subtitle" style="margin-bottom: 18px;">请输入管理员令牌以访问部署管理台。</p>
+      <p class="subtitle" style="margin-bottom: 18px;">
+        {{if or .HasLocalAccount .OIDCEnabled}}请验证管理员身份以访问部署控制台。{{else}}请输入管理员令牌以访问部署管理台。{{end}}
+      </p>
+
       {{if .Error}}
-        <div class="banner">认证失败：{{.Error}}</div>
+        <div class="error-bar">{{.Error}}</div>
       {{end}}
-      <form method="post" action="/admin/login" class="actions" style="margin: 0;">
-        <input type="password" name="token" placeholder="输入 DROPLANE_ADMIN_TOKEN" required autofocus style="width: 100%; padding: 9px 12px;">
-        <button type="submit" class="btn btn-primary">登录管理台</button>
-      </form>
+
+      {{if .OIDCEnabled}}
+        <a href="/admin/auth/oidc/login" class="btn {{if not .HasLocalAccount}}btn-primary{{else}}btn-secondary{{end}}">
+          使用 {{.OIDCLabel}} 单点登录
+        </a>
+        {{if or .HasLocalAccount .TokenLoginAllowed}}
+          <div class="auth-divider">或使用本地凭据</div>
+        {{end}}
+      {{end}}
+
+      {{if .HasLocalAccount}}
+        <form method="post" action="/admin/login" style="margin: 0;">
+          <input type="hidden" name="mode" value="password">
+          <div class="field">
+            <label class="field-label" for="login-user">用户名</label>
+            <input id="login-user" type="text" name="username" autocomplete="username" placeholder="管理员用户名" required autofocus>
+          </div>
+          <div class="field">
+            <label class="field-label" for="login-pass">密码{{if .LocalTOTPEnabled}} <span class="muted">（下一步验证 2FA）</span>{{end}}</label>
+            <input id="login-pass" type="password" name="password" autocomplete="current-password" placeholder="输入管理员密码" required>
+          </div>
+          <button type="submit" class="btn btn-primary" style="margin-top: 4px;">
+            {{if .LocalTOTPEnabled}}下一步：两步验证{{else}}登录管理台{{end}}
+          </button>
+        </form>
+      {{end}}
+
+      {{if .TokenLoginAllowed}}
+        {{if or .HasLocalAccount .OIDCEnabled}}
+          <details style="margin-top: 16px;">
+            <summary style="font-size: 12px; color: var(--muted);">使用管理员令牌登录（应急通道）</summary>
+            <form method="post" action="/admin/login" class="actions" style="margin: 12px 0 0;">
+              <input type="hidden" name="mode" value="token">
+              <input type="password" name="token" placeholder="输入 DROPLANE_ADMIN_TOKEN" required style="width: 100%; padding: 8px 11px;">
+              <button type="submit" class="btn btn-secondary">使用令牌登录</button>
+            </form>
+          </details>
+        {{else}}
+          <form method="post" action="/admin/login" class="actions" style="margin: 0;">
+            <input type="hidden" name="mode" value="token">
+            <input type="password" name="token" placeholder="输入 DROPLANE_ADMIN_TOKEN" required autofocus style="width: 100%; padding: 9px 12px;">
+            <button type="submit" class="btn btn-primary">登录管理台</button>
+          </form>
+          <p class="subtitle" style="margin-top: 12px;">登录后可在「安全与鉴权」中启用独立账号密码 + TOTP 2FA。</p>
+        {{end}}
+      {{end}}
     </div>
     <div class="footer">Droplane · Private Administration</div>
   </div>
   {{else}}
   <div class="wrap-wide">
     <div class="brand-bar">
-      <div class="brand-mark">
-        <span class="brand-glyph"></span>
-        <span>Droplane</span>
-        <span class="brand-sep">/</span>
-        <span class="brand-env">Console</span>
+      <div style="display:flex; align-items:center; flex-wrap:wrap; gap:8px;">
+        <div class="brand-mark">
+          <span class="brand-glyph"></span>
+          <span>Droplane</span>
+          <span class="brand-sep">/</span>
+          <span class="brand-env">Console</span>
+        </div>
+        <nav class="nav-tabs" aria-label="控制台导航">
+          <a class="nav-tab is-active" href="/admin">部署总览</a>
+          <a class="nav-tab" href="/admin/security">安全与鉴权</a>
+        </nav>
       </div>
       <div class="brand-meta">
+        <span class="badge">{{.Session.DisplayName}} · {{authMethodLabel .Session.AuthMethod}}</span>
         <span class="mono">{{.Runtime.Version}}{{if and .Runtime.Commit (ne .Runtime.Commit .Runtime.Version)}} ({{shortSHA .Runtime.Commit}}){{end}}</span>
         <span>·</span>
         <span>已运行 {{.Runtime.Uptime}}</span>
         <form method="post" action="/admin/gc" style="margin:0;">
+          <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
           <input type="hidden" name="return_app" value="{{.AppFilter}}">
           <input type="hidden" name="return_kind" value="{{.KindFilter}}">
           <input type="hidden" name="return_q" value="{{.QueryFilter}}">
@@ -49,6 +102,7 @@
           <button type="submit" class="btn btn-secondary btn-sm">执行磁盘 GC</button>
         </form>
         <form method="post" action="/admin/logout" style="margin:0;">
+          <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
           <button type="submit" class="btn btn-ghost btn-sm">退出</button>
         </form>
       </div>
@@ -121,16 +175,20 @@
           <div class="meta-val">{{if gt .Runtime.MaxReleasesPerApp 0}}每应用每平台 {{.Runtime.MaxReleasesPerApp}} 个{{else}}不限制{{end}}</div>
         </div>
         <div class="meta-item">
+          <div class="meta-label">鉴权与安全状态</div>
+          <div class="meta-val">
+            独立账号 {{if .HasLocalAccount}}已配置{{else}}未配置{{end}} ·
+            2FA {{if .TOTPEnabled}}已开启{{else}}未开启{{end}} ·
+            OIDC {{if .Runtime.OIDCEnabled}}{{.Runtime.OIDCLabel}}{{else}}未配置{{end}}
+          </div>
+        </div>
+        <div class="meta-item">
           <div class="meta-label">通知与签名集成</div>
           <div class="meta-val">
             Bark {{if .Runtime.BarkEnabled}}已启用{{else}}未配置{{end}} ·
             Webhook {{if .Runtime.WebhookEnabled}}已启用{{else}}未配置{{end}} ·
             zsign {{if .Runtime.ZSignEnabled}}已启用{{else}}未配置{{end}}
           </div>
-        </div>
-        <div class="meta-item">
-          <div class="meta-label">上传令牌 / SQLite</div>
-          <div class="meta-val">{{.Runtime.UploadTokenCount}} 个上传令牌 · DB {{formatBytes .Storage.DBBytes}}</div>
         </div>
       </div>
     </details>
@@ -148,6 +206,7 @@
             <div class="maint-desc">按「项目 + 平台」分组，仅保留最新 N 个有效构建，其余更旧产物立即撤销并删盘。</div>
           </div>
           <form method="post" action="/admin/prune" class="maint-form" onsubmit="return confirm('确认按当前保留策略撤销并删除更旧的产物文件？');">
+            <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
             <input type="hidden" name="return_app" value="{{.AppFilter}}">
             <input type="hidden" name="return_kind" value="{{.KindFilter}}">
             <input type="hidden" name="return_q" value="{{.QueryFilter}}">
@@ -175,6 +234,7 @@
             <div class="maint-desc">扫描并删除已过期、已撤销或无数据库记录的残留文件目录（当前待回收 {{.Storage.ReclaimableDirs}} 个 / {{formatBytes .Storage.ReclaimableBytes}}）。</div>
           </div>
           <form method="post" action="/admin/gc" class="maint-form">
+            <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
             <input type="hidden" name="return_app" value="{{.AppFilter}}">
             <input type="hidden" name="return_kind" value="{{.KindFilter}}">
             <input type="hidden" name="return_q" value="{{.QueryFilter}}">
@@ -189,6 +249,7 @@
             <div class="maint-desc">先执行磁盘 GC，再从 SQLite 彻底删除已过期/已撤销的历史条目（{{.Stats.ClosedReleases}} 条产物 · {{.Stats.ClosedGroups}} 个发布组）。</div>
           </div>
           <form method="post" action="/admin/purge-closed" class="maint-form" onsubmit="return confirm('确认永久清空所有已过期及已撤销的历史数据库记录与残留文件？此操作不可撤销。');">
+            <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
             <input type="hidden" name="return_app" value="{{.AppFilter}}">
             <input type="hidden" name="return_kind" value="{{.KindFilter}}">
             <input type="hidden" name="return_q" value="{{.QueryFilter}}">
@@ -247,6 +308,7 @@
                   <a class="link-action" href="/admin?app={{.AppSlug}}{{if $.IncludeClosed}}&amp;all=1{{end}}">查看明细</a>
                   {{if gt .ActiveCount 1}}
                   <form method="post" action="/admin/prune" class="row-actions" style="margin:0;" onsubmit="return confirm('确认清理 {{.AppSlug}} 的旧产物？');">
+                    <input type="hidden" name="_csrf" value="{{$.CSRFToken}}">
                     <input type="hidden" name="app" value="{{.AppSlug}}">
                     <input type="hidden" name="return_app" value="{{$.AppFilter}}">
                     <input type="hidden" name="return_kind" value="{{$.KindFilter}}">
@@ -317,9 +379,8 @@
                   {{if .IsActive}}
                     <a class="link-action" href="{{.URLs.GroupURL}}" target="_blank" rel="noopener">分流页</a>
                     <a class="link-action" href="{{.URLs.QRPNGURL}}" target="_blank" rel="noopener">万能码</a>
-                  {{end}}
-                  {{if .IsActive}}
                     <form method="post" action="/admin/groups/revoke/{{.Token}}" style="margin:0;" onsubmit="return confirm('仅撤销该发布组分流入口（子产物独立链接保留）？');">
+                      <input type="hidden" name="_csrf" value="{{$.CSRFToken}}">
                       <input type="hidden" name="return_app" value="{{$.AppFilter}}">
                       <input type="hidden" name="return_kind" value="{{$.KindFilter}}">
                       <input type="hidden" name="return_q" value="{{$.QueryFilter}}">
@@ -327,6 +388,7 @@
                       <button type="submit" class="btn btn-secondary btn-xs">仅撤销组</button>
                     </form>
                     <form method="post" action="/admin/groups/revoke/{{.Token}}" style="margin:0;" onsubmit="return confirm('确认撤销该发布组并同时删除其包含的 {{.ActiveChildren}} 个生效子产物？');">
+                      <input type="hidden" name="_csrf" value="{{$.CSRFToken}}">
                       <input type="hidden" name="revoke_releases" value="1">
                       <input type="hidden" name="return_app" value="{{$.AppFilter}}">
                       <input type="hidden" name="return_kind" value="{{$.KindFilter}}">
@@ -384,6 +446,7 @@
       </div>
 
       <form id="batch-revoke-form" method="post" action="/admin/revoke-batch" class="batch-bar" onsubmit="return confirmBatchRevoke();">
+        <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
         <input type="hidden" name="return_app" value="{{.AppFilter}}">
         <input type="hidden" name="return_kind" value="{{.KindFilter}}">
         <input type="hidden" name="return_q" value="{{.QueryFilter}}">
@@ -456,9 +519,8 @@
                     {{if .URLs.WebPreviewURL}}<a class="link-action" href="{{.URLs.WebPreviewURL}}" target="_blank" rel="noopener">预览</a>{{end}}
                     <a class="link-action" href="{{.URLs.QRPNGURL}}" target="_blank" rel="noopener">二维码</a>
                     {{if .URLs.QRInstallPNGURL}}<a class="link-action" href="{{.URLs.QRInstallPNGURL}}" target="_blank" rel="noopener">直装码</a>{{end}}
-                  {{end}}
-                  {{if .IsActive}}
                     <form method="post" action="/admin/revoke/{{.Token}}" style="margin:0;" onsubmit="return confirm('确认撤销该发布并删除底层产物文件？');">
+                      <input type="hidden" name="_csrf" value="{{$.CSRFToken}}">
                       <input type="hidden" name="return_app" value="{{$.AppFilter}}">
                       <input type="hidden" name="return_kind" value="{{$.KindFilter}}">
                       <input type="hidden" name="return_q" value="{{$.QueryFilter}}">

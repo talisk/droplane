@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow, noarchive">
+  <title>两步验证 · Droplane Console</title>
+  <link rel="stylesheet" href="{{staticCSS}}">
+</head>
+<body>
+  <div class="wrap-narrow">
+    <div class="card">
+      <div class="brand-mark" style="margin-bottom: 6px;">
+        <span class="brand-glyph"></span>
+        <span>Droplane</span>
+        <span class="brand-sep">/</span>
+        <span class="brand-env">2FA</span>
+      </div>
+      <p class="subtitle" style="margin-bottom: 18px;">
+        账号 <strong style="color: var(--text);">{{.Username}}</strong> 已启用 TOTP 两步验证。请输入验证器生成的 6 位动态码，或输入 8 位一次性恢复码（<code>XXXX-XXXX</code>）。
+      </p>
+
+      {{if .Error}}
+        <div class="error-bar">{{.Error}}</div>
+      {{end}}
+
+      <form method="post" action="/admin/login/2fa" style="margin: 0;">
+        <div class="field">
+          <label class="field-label" for="totp-code">动态验证码 / 恢复码</label>
+          <input id="totp-code" class="code-input" type="text" name="code" inputmode="text" autocomplete="one-time-code" placeholder="000000" required autofocus>
+        </div>
+        <button type="submit" class="btn btn-primary">验证并登录</button>
+      </form>
+
+      <div style="margin-top: 14px; text-align: center;">
+        <a class="link-action" href="/admin?local=1">返回账号密码登录</a>
+      </div>
+    </div>
+    <div class="footer">Droplane · Two-Factor Authentication</div>
+  </div>
+</body>
+</html>

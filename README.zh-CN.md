@@ -73,6 +73,18 @@ droplane publish ios ./build/App.xcarchive --mode testflight \
 
 ---
 
+## 管理后台独立鉴权、2FA 与 OIDC（authentik）自部署接入
+
+`/admin` 管理台提供应用部署概览、旧产物按保留数清理、批量撤销、发布组级联删除及独立安全中心（`/admin/security`）：
+
+- **独立账号 + TOTP 2FA**：与 API Token 解耦的本地用户名与 PBKDF2-HMAC-SHA256（60 万轮）密码；内置 RFC 6238 TOTP 扫码绑定、防重放校验与 8 个一次性备用恢复码；支持查看与强制下线其他设备会话、登录失败限流、CSRF 防护，并可关闭 `DROPLANE_ADMIN_TOKEN` 网页登录（不影响 CLI / REST API）。
+- **自部署 OIDC 单点登录**：原生支持 OIDC Discovery + PKCE (`S256`) + JWKS (`RS256`/`PS256`/`ES256`) 验签与 `groups` / `email` / `subject` 白名单，可直接对接 **authentik**、Authelia、Keycloak、Pocket ID 等自托管身份提供方；回调地址为 `<DROPLANE_BASE_URL>/admin/auth/oidc/callback`。
+- **离线应急恢复 CLI**：`droplane admin hash-password`、`droplane admin reset-password`、`droplane admin reset-2fa`。
+
+完整 authentik 接入步骤与环境变量模板见 [deploy/oidc-authentik.md](deploy/oidc-authentik.md) 与 [deploy/env.example](deploy/env.example)。
+
+---
+
 ## 协议
 
 本项目基于 **MIT License** 开源，详见 [LICENSE](LICENSE)。

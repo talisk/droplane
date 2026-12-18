@@ -53,6 +53,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return runDoctor(args[1:], stdout, stderr)
 	case "init":
 		return runInit(args[1:], stdout, stderr)
+	case "admin":
+		return runAdmin(args[1:], stdout, stderr)
 	case "version", "-v", "--version":
 		fmt.Fprintf(stdout, "droplane %s (%s, %s/%s)\n", Version, Commit, runtime.GOOS, runtime.GOARCH)
 		return 0
@@ -78,6 +80,7 @@ Usage:
   droplane stats   [--json]                      Show server storage & release metrics
   droplane doctor                                Check local signing toolchain and server health
   droplane init    [--project] [--force]         Create ~/.config/droplane/config.toml or .droplane.yaml
+  droplane admin   <hash-password|reset-2fa|reset-password>  Offline admin password & 2FA recovery helpers
   droplane version                               Print binary version
 
 iOS publish modes (--mode):
