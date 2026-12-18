@@ -221,21 +221,47 @@
       var kind = "{{.Release.Kind}}";
       var groupUrl = "{{.ParentGroupURL}}";
       var isAndroid = /Android/i.test(ua);
-      var isIOS = /iPhone|iPad|iPod/i.test(ua) || (/Macintosh/i.test(ua) && (navigator.maxTouchPoints || 0) > 1);
-      var iosMajor = 0, iosMinor = 0;
-      if (isIOS) {
-        var m = ua.match(/OS (\d+)[_.](\d+)/) || ua.match(/Version\/(\d+)\.(\d+)/);
-        if (m) { iosMajor = parseInt(m[1], 10); iosMinor = parseInt(m[2], 10); }
+      var isIPad = /iPad/i.test(ua) || (/Macintosh/i.test(ua) && (navigator.maxTouchPoints || 0) > 1);
+      var isIOS = /iPhone|iPad|iPod/i.test(ua) || isIPad;
+
+      function detectIOSVersion(u) {
+        var osM = u.match(/OS (\d+)[_.](\d+)(?:[_.](\d+))?/);
+        var verM = u.match(/Version\/(\d+)\.(\d+)(?:\.(\d+))?/);
+        var osMaj = osM ? parseInt(osM[1], 10) : 0;
+        var osMin = osM ? parseInt(osM[2], 10) : 0;
+        var osPat = (osM && osM[3]) ? parseInt(osM[3], 10) : 0;
+        var vMaj = verM ? parseInt(verM[1], 10) : 0;
+        var vMin = verM ? parseInt(verM[2], 10) : 0;
+        var vPat = (verM && verM[3]) ? parseInt(verM[3], 10) : 0;
+        var frozenOS = (osMaj === 18 && osMin >= 6);
+        if (vMaj >= 19 && (frozenOS || osMaj === 0)) {
+          return { major: vMaj, minor: vMin, patch: vPat, label: vMaj + "." + vMin + (vPat > 0 ? "." + vPat : ""), frozen: false };
+        }
+        if (frozenOS && vMaj === 0) {
+          return { major: 18, minor: osMin, patch: osPat, label: "18+", frozen: true };
+        }
+        if (osMaj > 0) {
+          return { major: osMaj, minor: osMin, patch: osPat, label: osMaj + "." + osMin + (osPat > 0 ? "." + osPat : ""), frozen: false };
+        }
+        if (vMaj > 0) {
+          return { major: vMaj, minor: vMin, patch: vPat, label: vMaj + "." + vMin + (vPat > 0 ? "." + vPat : ""), frozen: false };
+        }
+        return { major: 0, minor: 0, patch: 0, label: "", frozen: false };
       }
-      var trollEligible = isIOS && iosMajor >= 14 && (iosMajor < 17 || (iosMajor === 17 && iosMinor === 0));
+
+      var iosVer = isIOS ? detectIOSVersion(ua) : { major: 0, minor: 0, patch: 0, label: "", frozen: false };
+      var iosFamily = isIPad ? "iPadOS" : "iOS";
+      var iosDisplay = iosVer.label ? (iosFamily + " " + iosVer.label) : iosFamily;
+      var trollEligible = isIOS && !iosVer.frozen && iosVer.major >= 14 &&
+        (iosVer.major < 17 || (iosVer.major === 17 && iosVer.minor === 0 && iosVer.patch === 0));
       var warn = document.getElementById("os-warn-banner");
       if (warn) {
         var suffix = groupUrl ? ' <a href="' + groupUrl + '" style="color:inherit;font-weight:700;text-decoration:underline;">点此切换到适配本机的版本 →</a>' : "";
         if (kind === "ios-trollstore" && isIOS && !trollEligible) {
-          warn.innerHTML = "检测到当前设备为 <strong>iOS " + (iosMajor > 0 ? (iosMajor + "." + iosMinor) : "高版本") + "</strong>，不支持 TrollStore（点击上方按钮会误跳系统「放大器」App）；请改用 <strong>iOS Ad-Hoc OTA</strong> 或 <strong>TestFlight</strong> 安装。" + suffix;
+          warn.innerHTML = "检测到当前设备为 <strong>" + iosDisplay + "</strong>，不支持 TrollStore（点击上方按钮会误跳系统「放大器」App）；请改用 <strong>iOS Ad-Hoc OTA</strong> 或 <strong>TestFlight</strong> 安装。" + suffix;
           warn.classList.remove("hidden");
         } else if (kind === "android" && isIOS) {
-          warn.innerHTML = "检测到当前为 <strong>iOS 设备</strong>，Android APK 无法在此设备安装。" + suffix;
+          warn.innerHTML = "检测到当前为 <strong>" + iosFamily + " 设备</strong>，Android APK 无法在此设备安装。" + suffix;
           warn.classList.remove("hidden");
         } else if (kind.indexOf("ios-") === 0 && isAndroid) {
           warn.innerHTML = "检测到当前为 <strong>Android 设备</strong>，当前链接为 iOS 安装包。" + suffix;

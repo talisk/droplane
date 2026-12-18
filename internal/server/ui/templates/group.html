@@ -170,23 +170,42 @@
       }
 
       var isAndroid = /Android/i.test(ua);
-      var isIOS = /iPhone|iPad|iPod/i.test(ua) || (/Macintosh/i.test(ua) && (navigator.maxTouchPoints || 0) > 1);
-      var iosMajor = 0, iosMinor = 0;
-      if (isIOS) {
-        var m = ua.match(/OS (\d+)[_.](\d+)/);
-        if (m) {
-          iosMajor = parseInt(m[1], 10);
-          iosMinor = parseInt(m[2], 10);
-        } else {
-          // iPadOS desktop-mode Safari exposes Safari Version/X.Y
-          var v = ua.match(/Version\/(\d+)\.(\d+)/);
-          if (v) {
-            iosMajor = parseInt(v[1], 10);
-            iosMinor = parseInt(v[2], 10);
-          }
+      var isIPad = /iPad/i.test(ua) || (/Macintosh/i.test(ua) && (navigator.maxTouchPoints || 0) > 1);
+      var isIOS = /iPhone|iPad|iPod/i.test(ua) || isIPad;
+
+      function detectIOSVersion(u) {
+        var osM = u.match(/OS (\d+)[_.](\d+)(?:[_.](\d+))?/);
+        var verM = u.match(/Version\/(\d+)\.(\d+)(?:\.(\d+))?/);
+        var osMaj = osM ? parseInt(osM[1], 10) : 0;
+        var osMin = osM ? parseInt(osM[2], 10) : 0;
+        var osPat = (osM && osM[3]) ? parseInt(osM[3], 10) : 0;
+        var vMaj = verM ? parseInt(verM[1], 10) : 0;
+        var vMin = verM ? parseInt(verM[2], 10) : 0;
+        var vPat = (verM && verM[3]) ? parseInt(verM[3], 10) : 0;
+        var frozenOS = (osMaj === 18 && osMin >= 6);
+
+        // Apple freezes "CPU iPhone OS 18_6/18_7" on iOS 26/27+; Safari's Version/X.Y carries the real release.
+        if (vMaj >= 19 && (frozenOS || osMaj === 0)) {
+          return { major: vMaj, minor: vMin, patch: vPat, label: vMaj + "." + vMin + (vPat > 0 ? "." + vPat : ""), frozen: false };
         }
+        if (frozenOS && vMaj === 0) {
+          // Non-Safari / WebView on iOS 18.6+/26/27 omits Version/ and only exposes frozen OS 18_6/18_7.
+          return { major: 18, minor: osMin, patch: osPat, label: "18+", frozen: true };
+        }
+        if (osMaj > 0) {
+          return { major: osMaj, minor: osMin, patch: osPat, label: osMaj + "." + osMin + (osPat > 0 ? "." + osPat : ""), frozen: false };
+        }
+        if (vMaj > 0) {
+          return { major: vMaj, minor: vMin, patch: vPat, label: vMaj + "." + vMin + (vPat > 0 ? "." + vPat : ""), frozen: false };
+        }
+        return { major: 0, minor: 0, patch: 0, label: "", frozen: false };
       }
-      var trollEligible = isIOS && iosMajor >= 14 && (iosMajor < 17 || (iosMajor === 17 && iosMinor === 0));
+
+      var iosVer = isIOS ? detectIOSVersion(ua) : { major: 0, minor: 0, patch: 0, label: "", frozen: false };
+      var iosFamily = isIPad ? "iPadOS" : "iOS";
+      var iosDisplay = iosVer.label ? (iosFamily + " " + iosVer.label) : iosFamily;
+      var trollEligible = isIOS && !iosVer.frozen && iosVer.major >= 14 &&
+        (iosVer.major < 17 || (iosVer.major === 17 && iosVer.minor === 0 && iosVer.patch === 0));
 
       var osEl = document.getElementById("os-detected");
       var adviceEl = document.getElementById("os-advice");
@@ -194,12 +213,11 @@
 
       var priority = [];
       if (isIOS) {
-        var verLabel = iosMajor > 0 ? ("iOS / iPadOS " + iosMajor + "." + iosMinor) : "iOS / iPadOS";
         if (trollEligible) {
-          osEl.textContent = "已识别：" + verLabel + "（支持 TrollStore / Ad-Hoc / TestFlight）";
+          osEl.textContent = "已识别：" + iosDisplay + "（支持 TrollStore / Ad-Hoc / TestFlight）";
           priority = ["ios-trollstore", "ios-adhoc", "ios-testflight", "web"];
         } else {
-          osEl.textContent = "已识别：" + verLabel;
+          osEl.textContent = "已识别：" + iosDisplay;
           adviceEl.textContent = "不支持 TrollStore，优先推荐 Ad-Hoc / TestFlight";
           priority = ["ios-adhoc", "ios-testflight", "web"];
         }
@@ -238,9 +256,9 @@
         var kind = card.getAttribute("data-kind");
         if (isIOS) {
           if (kind === "android") {
-            markIncompatible(card, "当前为 iOS 设备，Android APK 无法在此设备安装。");
+            markIncompatible(card, "当前为 " + iosFamily + " 设备，Android APK 无法在此设备安装。");
           } else if (kind === "ios-trollstore" && !trollEligible) {
-            markIncompatible(card, "当前设备为 " + (iosMajor > 0 ? ("iOS " + iosMajor + "." + iosMinor) : "高版本 iOS") + "，不支持 TrollStore（点击会误跳系统「放大器」App），请优先使用 Ad-Hoc OTA 或 TestFlight。");
+            markIncompatible(card, "当前设备为 " + iosDisplay + "，不支持 TrollStore（点击会误跳系统「放大器」App），请优先使用 Ad-Hoc OTA 或 TestFlight。");
           }
         } else if (isAndroid) {
           if (kind.indexOf("ios-") === 0) {
@@ -283,7 +301,7 @@
         recLabel.classList.add("hidden");
         recSlot.classList.add("hidden");
         if (isIOS && !trollEligible) {
-          warnEl.innerHTML = "当前发布组暂未包含适用于 <strong>iOS " + (iosMajor > 0 ? (iosMajor + "." + iosMinor) : "高版本") + "</strong> 的 Ad-Hoc OTA 或 TestFlight 版本（TrollStore 仅支持 iOS 14.0–17.0）。请联系开发者补充 <code>--mode adhoc</code> 或 <code>--mode testflight</code> 发布。";
+          warnEl.innerHTML = "当前发布组暂未包含适用于 <strong>" + iosDisplay + "</strong> 的 Ad-Hoc OTA 或 TestFlight 版本（TrollStore 仅支持 iOS 14.0–17.0）。请联系开发者补充 <code>--mode adhoc</code> 或 <code>--mode testflight</code> 发布。";
           warnEl.classList.remove("hidden");
         } else if (isAndroid) {
           warnEl.innerHTML = "当前发布组暂未包含 Android APK 或 Web 预览版本。";
