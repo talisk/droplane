@@ -41,6 +41,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return runServe(args[1:], stdout, stderr)
 	case "publish":
 		return runPublish(args[1:], stdout, stderr)
+	case "group":
+		return runGroup(args[1:], stdout, stderr)
 	case "list", "ls":
 		return runList(args[1:], stdout, stderr)
 	case "revoke", "rm":
@@ -69,7 +71,8 @@ func printUsage(w io.Writer) {
 
 Usage:
   droplane serve   [flags]                       Start the Droplane HTTP server
-  droplane publish <web|android|ios> [path]      Package, sign (iOS), and publish an artifact
+  droplane publish <web|android|ios|bundle> ...  Package, sign (iOS), and publish one or multiple artifacts
+  droplane group   create --tokens t1,t2,...     Combine existing releases into a unified OS-routing page
   droplane list    [--app ...] [--kind ...]      List active releases
   droplane revoke  <token>                       Revoke a release and delete stored files
   droplane stats   [--json]                      Show server storage & release metrics
@@ -132,11 +135,14 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 
 func runPublish(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: droplane publish <web|android|ios> [path] [flags]")
+		fmt.Fprintln(stderr, "usage: droplane publish <web|android|ios|bundle> [path] [flags]")
 		return 2
 	}
 
 	platform := strings.ToLower(args[0])
+	if platform == "bundle" || platform == "multi" {
+		return runPublishBundle(args[1:], stdout, stderr)
+	}
 	rest := args[1:]
 	// Allow positional path right after platform (`droplane publish web ./dist --app foo`).
 	var positionalPath string
@@ -753,4 +759,429 @@ func firstNonEmptyStr(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func runPublishBundle(args []string, stdout, stderr io.Writer) int {
+	cwd, _ := os.Getwd()
+	gcfg, err := LoadGlobalConfig("")
+	if err != nil {
+		fmt.Fprintf(stderr, "config error: %v\n", err)
+		return 1
+	}
+	pcfg, _, err := LoadProjectConfig(cwd)
+	if err != nil {
+		fmt.Fprintf(stderr, "project config error: %v\n", err)
+		return 1
+	}
+
+	fs := flag.NewFlagSet("publish bundle", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var (
+		serverURL     = gcfg.Server
+		token         = gcfg.Token
+		appSlug       = firstNonEmptyStr(pcfg.App, DetectAppSlug(cwd))
+		appName       = pcfg.AppName
+		version       = ""
+		buildNumber   = ""
+		channel       = pcfg.Channel
+		notes         = ""
+		ttl           = firstNonEmptyStr(pcfg.TTL, gcfg.DefaultTTL)
+		webPath       = ""
+		androidPath   = ""
+		iosAdHocPath  = ""
+		iosTrollPath  = ""
+		iosTFPath     = ""
+		tfURL         = pcfg.IOS.TestFlightURL
+		skipUploadASC = false
+		spaFallback   = true
+		resignRemote  = false
+		teamID        = gcfg.IOS.TeamID
+		signIdentity  = gcfg.IOS.SigningIdentity
+		profilePath   = gcfg.IOS.AdHocProfile
+		entitlements  = pcfg.IOS.Entitlements
+		ascKeyID      = gcfg.IOS.ASCKeyID
+		ascIssuerID   = gcfg.IOS.ASCIssuerID
+		ascKeyPath    = gcfg.IOS.ASCKeyPath
+		qrOutPath     = ""
+		qrIOSOutPath  = ""
+		noQR          = false
+		jsonOut       = false
+	)
+	if pcfg.Web.SPAFallback != nil {
+		spaFallback = *pcfg.Web.SPAFallback
+	}
+
+	fs.StringVar(&serverURL, "server", serverURL, "Droplane server base URL")
+	fs.StringVar(&token, "token", token, "Droplane upload/admin Bearer token")
+	fs.StringVar(&appSlug, "app", appSlug, "App slug")
+	fs.StringVar(&appName, "name", appName, "Display name override")
+	fs.StringVar(&version, "version", version, "Version string")
+	fs.StringVar(&buildNumber, "build", buildNumber, "Build number")
+	fs.StringVar(&channel, "channel", channel, "Release channel")
+	fs.StringVar(&notes, "notes", notes, "Release notes / changelog")
+	fs.StringVar(&ttl, "ttl", ttl, "TTL duration (e.g. 24h, 7d, 30d, never)")
+	fs.StringVar(&webPath, "web", "", "Path to Web dist directory or .zip")
+	fs.StringVar(&androidPath, "android", "", "Path to Android .apk")
+	fs.StringVar(&iosAdHocPath, "ios-adhoc", "", "Path to iOS .xcarchive, .ipa, or .app for Ad-Hoc OTA (itms-services://)")
+	fs.StringVar(&iosTrollPath, "ios-trollstore", "", "Path to iOS .xcarchive, .app, .ipa, or .tipa for TrollStore")
+	fs.StringVar(&iosTFPath, "ios-testflight", "", "Optional iOS .xcarchive or .ipa for TestFlight upload")
+	fs.StringVar(&tfURL, "ios-testflight-url", tfURL, "TestFlight invite/public URL (https://testflight.apple.com/join/...)")
+	fs.BoolVar(&skipUploadASC, "skip-asc-upload", false, "Register TestFlight link without running xcrun altool")
+	fs.BoolVar(&spaFallback, "spa", spaFallback, "Enable SPA fallback for Web preview")
+	fs.BoolVar(&resignRemote, "resign-remote", false, "Request server-side zsign re-signing for iOS Ad-Hoc")
+	fs.StringVar(&teamID, "team-id", teamID, "Apple Developer Team ID")
+	fs.StringVar(&signIdentity, "sign-identity", signIdentity, "macOS codesign identity")
+	fs.StringVar(&profilePath, "profile", profilePath, "Path to .mobileprovision for manual Ad-Hoc signing")
+	fs.StringVar(&entitlements, "entitlements", entitlements, "Custom entitlements.plist for TrollStore")
+	fs.StringVar(&ascKeyID, "asc-key-id", ascKeyID, "App Store Connect API Key ID")
+	fs.StringVar(&ascIssuerID, "asc-issuer-id", ascIssuerID, "App Store Connect API Issuer UUID")
+	fs.StringVar(&ascKeyPath, "asc-key-path", ascKeyPath, "Path to AuthKey_<KeyID>.p8")
+	fs.StringVar(&qrOutPath, "qr-out", "", "Save unified multi-OS routing hub QR PNG to this path")
+	fs.StringVar(&qrIOSOutPath, "qr-ios-out", "", "Save iOS direct-install QR PNG (itms-services:// / TestFlight / TrollStore) to this path")
+	fs.BoolVar(&noQR, "no-qr", false, "Disable terminal ASCII QR output")
+	fs.BoolVar(&jsonOut, "json", false, "Print structured JSON result")
+
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if serverURL == "" || token == "" {
+		fmt.Fprintln(stderr, "error: --server and --token (or ~/.config/droplane/config.toml) are required")
+		return 1
+	}
+
+	hasTF := strings.TrimSpace(tfURL) != ""
+	if webPath == "" && androidPath == "" && iosAdHocPath == "" && iosTrollPath == "" && !hasTF {
+		fmt.Fprintln(stderr, "error: specify at least one artifact flag (--web, --android, --ios-adhoc, --ios-trollstore, or --ios-testflight-url)")
+		return 2
+	}
+
+	ctx := context.Background()
+	gitMeta := DetectGitMeta(cwd)
+	client := NewClient(strings.TrimRight(serverURL, "/"), token)
+	iosOpts := signer.IOSOptions{
+		TeamID:           teamID,
+		SigningIdentity:  signIdentity,
+		ProvisionProfile: expandHome(profilePath),
+		EntitlementsPath: expandHome(entitlements),
+		ASCKeyID:         ascKeyID,
+		ASCIssuerID:      ascIssuerID,
+		ASCKeyPath:       expandHome(ascKeyPath),
+	}
+
+	var cleanups []func()
+	defer func() {
+		for _, fn := range cleanups {
+			fn()
+		}
+	}()
+
+	var (
+		tokens       []string
+		iosDirectURL string
+	)
+	baseParams := func(k model.Kind) UploadParams {
+		return UploadParams{
+			App:         appSlug,
+			AppName:     appName,
+			Kind:        k,
+			Version:     version,
+			BuildNumber: buildNumber,
+			Channel:     channel,
+			Notes:       notes,
+			CommitSHA:   gitMeta.CommitSHA,
+			Branch:      gitMeta.Branch,
+			TTL:         ttl,
+			Silent:      true, // send one unified group notification instead of N separate pings
+		}
+	}
+
+	// 1. iOS Ad-Hoc OTA
+	if iosAdHocPath != "" {
+		p := baseParams(model.KindIOSAdHoc)
+		if resignRemote {
+			p.FilePath = iosAdHocPath
+			p.Resign = true
+		} else {
+			prep, err := signer.PrepareAdHocIPA(ctx, iosAdHocPath, iosOpts)
+			if err != nil {
+				fmt.Fprintf(stderr, "error preparing iOS Ad-Hoc: %v\n", err)
+				return 1
+			}
+			cleanups = append(cleanups, prep.Cleanup)
+			p.FilePath = prep.Path
+			p.AppName = firstNonEmptyStr(p.AppName, prep.AppName)
+			p.Version = firstNonEmptyStr(p.Version, prep.Version)
+			p.BuildNumber = firstNonEmptyStr(p.BuildNumber, prep.BuildNumber)
+			p.BundleID = prep.BundleID
+		}
+		res, err := client.CreateRelease(ctx, p)
+		if err != nil {
+			fmt.Fprintf(stderr, "publish ios-adhoc failed: %v\n", err)
+			return 1
+		}
+		tokens = append(tokens, res.Token)
+		iosDirectURL = res.URLs.InstallURL
+	}
+
+	// 2. iOS TestFlight
+	if hasTF {
+		p := baseParams(model.KindIOSTestFlight)
+		p.ExternalURL = strings.TrimSpace(tfURL)
+		p.TFStatus = "UPLOADED"
+		if !skipUploadASC && iosTFPath != "" {
+			prep, err := signer.UploadToTestFlight(ctx, iosTFPath, iosOpts)
+			if err != nil {
+				fmt.Fprintf(stderr, "upload TestFlight failed: %v\n", err)
+				return 1
+			}
+			cleanups = append(cleanups, prep.Cleanup)
+			p.AppName = firstNonEmptyStr(p.AppName, prep.AppName)
+			p.Version = firstNonEmptyStr(p.Version, prep.Version)
+			p.BuildNumber = firstNonEmptyStr(p.BuildNumber, prep.BuildNumber)
+			p.BundleID = prep.BundleID
+		} else if iosTFPath != "" {
+			if info, err := artifact.ParseIPA(iosTFPath); err == nil {
+				p.AppName = firstNonEmptyStr(p.AppName, info.AppName)
+				p.Version = firstNonEmptyStr(p.Version, info.Version)
+				p.BuildNumber = firstNonEmptyStr(p.BuildNumber, info.BuildNumber)
+				p.BundleID = info.BundleID
+			}
+		}
+		res, err := client.CreateRelease(ctx, p)
+		if err != nil {
+			fmt.Fprintf(stderr, "publish ios-testflight failed: %v\n", err)
+			return 1
+		}
+		tokens = append(tokens, res.Token)
+		if iosDirectURL == "" {
+			iosDirectURL = res.URLs.InstallURL
+		}
+	}
+
+	// 3. iOS TrollStore
+	if iosTrollPath != "" {
+		p := baseParams(model.KindIOSTrollStore)
+		prep, err := signer.PrepareTrollStorePackage(ctx, iosTrollPath, iosOpts)
+		if err != nil {
+			fmt.Fprintf(stderr, "error preparing TrollStore package: %v\n", err)
+			return 1
+		}
+		cleanups = append(cleanups, prep.Cleanup)
+		p.FilePath = prep.Path
+		p.AppName = firstNonEmptyStr(p.AppName, prep.AppName)
+		p.Version = firstNonEmptyStr(p.Version, prep.Version)
+		p.BuildNumber = firstNonEmptyStr(p.BuildNumber, prep.BuildNumber)
+		p.BundleID = prep.BundleID
+		res, err := client.CreateRelease(ctx, p)
+		if err != nil {
+			fmt.Fprintf(stderr, "publish ios-trollstore failed: %v\n", err)
+			return 1
+		}
+		tokens = append(tokens, res.Token)
+		if iosDirectURL == "" {
+			iosDirectURL = res.URLs.InstallURL
+		}
+	}
+
+	// 4. Android APK
+	if androidPath != "" {
+		p := baseParams(model.KindAndroid)
+		p.FilePath = androidPath
+		res, err := client.CreateRelease(ctx, p)
+		if err != nil {
+			fmt.Fprintf(stderr, "publish android failed: %v\n", err)
+			return 1
+		}
+		tokens = append(tokens, res.Token)
+	}
+
+	// 5. Web static preview
+	if webPath != "" {
+		p := baseParams(model.KindWeb)
+		p.SPAFallback = &spaFallback
+		fi, err := os.Stat(webPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "web artifact error: %v\n", err)
+			return 1
+		}
+		if fi.IsDir() {
+			tmpZip := filepath.Join(os.TempDir(), fmt.Sprintf("droplane-web-%d.zip", time.Now().UnixNano()))
+			if _, _, err := artifact.PackDirectoryToZip(webPath, tmpZip); err != nil {
+				fmt.Fprintf(stderr, "error packaging web dir: %v\n", err)
+				return 1
+			}
+			cleanups = append(cleanups, func() { _ = os.Remove(tmpZip) })
+			p.FilePath = tmpZip
+		} else {
+			p.FilePath = webPath
+		}
+		res, err := client.CreateRelease(ctx, p)
+		if err != nil {
+			fmt.Fprintf(stderr, "publish web failed: %v\n", err)
+			return 1
+		}
+		tokens = append(tokens, res.Token)
+	}
+
+	grp, err := client.CreateGroup(ctx, CreateGroupParams{
+		App:     appSlug,
+		AppName: appName,
+		Version: version,
+		Notes:   notes,
+		TTL:     ttl,
+		Tokens:  tokens,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "create group failed: %v\n", err)
+		return 1
+	}
+
+	if qrOutPath != "" {
+		if pngBytes, err := artifact.GenerateQRPNG(grp.URLs.GroupURL, 360); err == nil {
+			_ = os.WriteFile(qrOutPath, pngBytes, 0o644)
+		}
+	}
+	if qrIOSOutPath != "" && iosDirectURL != "" {
+		if pngBytes, err := artifact.GenerateQRPNG(iosDirectURL, 360); err == nil {
+			_ = os.WriteFile(qrIOSOutPath, pngBytes, 0o644)
+		}
+	}
+
+	if jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(grp)
+		return 0
+	}
+
+	fmt.Fprintf(stdout, "\nPublished Multi-OS Bundle %s (%d variants)\n", grp.AppName, len(grp.Releases))
+	fmt.Fprintf(stdout, "  Group Token: %s\n", grp.Token)
+	fmt.Fprintf(stdout, "  Routing Hub: %s\n", grp.URLs.GroupURL)
+	fmt.Fprintf(stdout, "  Hub QR PNG:  %s\n", grp.URLs.QRPNGURL)
+	for _, r := range grp.Releases {
+		fmt.Fprintf(stdout, "  - %-15s landing=%s  install_qr=%s\n", r.Kind.Label(), r.URLs.LandingURL, r.URLs.QRInstallPNGURL)
+	}
+	if qrOutPath != "" {
+		fmt.Fprintf(stdout, "  Saved Hub QR: %s\n", qrOutPath)
+	}
+	if qrIOSOutPath != "" && iosDirectURL != "" {
+		fmt.Fprintf(stdout, "  Saved iOS QR: %s\n", qrIOSOutPath)
+	}
+	if !noQR {
+		if qrText, err := artifact.GenerateQRTerminal(grp.URLs.GroupURL); err == nil {
+			fmt.Fprintf(stdout, "\n%s", qrText)
+		}
+	}
+	return 0
+}
+
+func runGroup(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "usage: droplane group <create|revoke> [flags]")
+		return 2
+	}
+	gcfg, err := LoadGlobalConfig("")
+	if err != nil {
+		fmt.Fprintf(stderr, "config error: %v\n", err)
+		return 1
+	}
+
+	switch args[0] {
+	case "create":
+		fs := flag.NewFlagSet("group create", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		var (
+			serverURL = gcfg.Server
+			token     = gcfg.Token
+			appSlug   = ""
+			appName   = ""
+			version   = ""
+			notes     = ""
+			ttl       = ""
+			tokensCSV = ""
+			qrOutPath = ""
+			jsonOut   = false
+		)
+		fs.StringVar(&serverURL, "server", serverURL, "Droplane server URL")
+		fs.StringVar(&token, "token", token, "Upload or admin token")
+		fs.StringVar(&appSlug, "app", "", "App slug")
+		fs.StringVar(&appName, "name", "", "Display name")
+		fs.StringVar(&version, "version", "", "Version string")
+		fs.StringVar(&notes, "notes", "", "Release notes")
+		fs.StringVar(&ttl, "ttl", "", "TTL duration override")
+		fs.StringVar(&tokensCSV, "tokens", "", "Comma-separated release tokens to combine")
+		fs.StringVar(&qrOutPath, "qr-out", "", "Save unified hub QR PNG to this path")
+		fs.BoolVar(&jsonOut, "json", false, "JSON output")
+		if err := fs.Parse(args[1:]); err != nil {
+			return 2
+		}
+		var tokens []string
+		for _, part := range strings.Split(tokensCSV, ",") {
+			if t := strings.TrimSpace(part); t != "" {
+				tokens = append(tokens, t)
+			}
+		}
+		tokens = append(tokens, fs.Args()...)
+		if len(tokens) == 0 {
+			fmt.Fprintln(stderr, "usage: droplane group create --tokens <tok1,tok2,...> [--app ...] [--json]")
+			return 2
+		}
+		client := NewClient(strings.TrimRight(serverURL, "/"), token)
+		grp, err := client.CreateGroup(context.Background(), CreateGroupParams{
+			App:     appSlug,
+			AppName: appName,
+			Version: version,
+			Notes:   notes,
+			TTL:     ttl,
+			Tokens:  tokens,
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		if qrOutPath != "" {
+			if pngBytes, err := artifact.GenerateQRPNG(grp.URLs.GroupURL, 360); err == nil {
+				_ = os.WriteFile(qrOutPath, pngBytes, 0o644)
+			}
+		}
+		if jsonOut {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(grp)
+			return 0
+		}
+		fmt.Fprintf(stdout, "Created Release Group %s\n  Routing Hub: %s\n  Hub QR PNG:  %s\n", grp.Token, grp.URLs.GroupURL, grp.URLs.QRPNGURL)
+		return 0
+
+	case "revoke", "rm":
+		fs := flag.NewFlagSet("group revoke", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		var (
+			serverURL      = gcfg.Server
+			token          = gcfg.Token
+			revokeReleases = false
+		)
+		fs.StringVar(&serverURL, "server", serverURL, "Droplane server URL")
+		fs.StringVar(&token, "token", token, "Admin token")
+		fs.BoolVar(&revokeReleases, "revoke-releases", false, "Also revoke and delete all child releases in this group")
+		if err := fs.Parse(args[1:]); err != nil {
+			return 2
+		}
+		if fs.NArg() != 1 {
+			fmt.Fprintln(stderr, "usage: droplane group revoke [--revoke-releases] <group-token>")
+			return 2
+		}
+		client := NewClient(strings.TrimRight(serverURL, "/"), token)
+		if err := client.RevokeGroup(context.Background(), fs.Arg(0), revokeReleases); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "Revoked release group %s\n", fs.Arg(0))
+		return 0
+
+	default:
+		fmt.Fprintf(stderr, "unknown group subcommand %q (expected: create, revoke)\n", args[0])
+		return 2
+	}
 }

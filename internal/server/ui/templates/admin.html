@@ -63,6 +63,57 @@
       </div>
     </div>
 
+    {{if .Groups}}
+    <div class="card" style="margin-bottom:20px;">
+      <div class="toolbar" style="margin-bottom:10px;">
+        <strong>多端分流发布组（{{len .Groups}}）</strong>
+        <span style="font-size:12px;color:var(--muted);">任意设备扫码自动按操作系统分流推荐</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>项目 / 版本</th>
+              <th>包含平台</th>
+              <th>发布 / 有效期</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{range .Groups}}
+            <tr>
+              <td>
+                <div><strong>{{.AppName}}</strong>{{if .Version}} <span class="badge">v{{.Version}}</span>{{end}}</div>
+                <div class="mono" style="color:var(--muted);">{{.AppSlug}}</div>
+              </td>
+              <td>
+                <div class="badges" style="margin:0;">
+                  {{range .Releases}}<span class="badge">{{.Kind.Label}}</span>{{end}}
+                </div>
+              </td>
+              <td>
+                <div>{{formatTime .CreatedAt}}</div>
+                <div style="color:var(--muted);font-size:12px;">至 {{formatTimePtr .ExpiresAt}}</div>
+              </td>
+              <td>
+                <div class="row-actions">
+                  <a href="{{.URLs.GroupURL}}" target="_blank" rel="noopener">分流引导页</a>
+                  <a href="{{.URLs.QRPNGURL}}" target="_blank" rel="noopener">万能码</a>
+                  {{if not .RevokedAt}}
+                  <form method="post" action="/admin/groups/revoke/{{.Token}}" style="margin:0" onsubmit="return confirm('确认撤销该发布组链接？');">
+                    <button type="submit" class="btn btn-danger btn-sm">撤销组</button>
+                  </form>
+                  {{end}}
+                </div>
+              </td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    {{end}}
+
     <div class="card">
       <div class="toolbar">
         <form method="get" action="/admin">

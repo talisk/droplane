@@ -177,10 +177,12 @@ func (s *Server) registerRoutes() {
 
 	// Public unguessable artifact routes.
 	s.mux.HandleFunc("GET /r/{token}", s.handleLanding)
+	s.mux.HandleFunc("GET /g/{token}", s.handleGroupLanding)
 	s.mux.HandleFunc("GET /d/{token}/{filename}", s.handleDownload)
 	s.mux.HandleFunc("HEAD /d/{token}/{filename}", s.handleDownload)
 	s.mux.HandleFunc("GET /m/{token}/manifest.plist", s.handleManifest)
 	s.mux.HandleFunc("GET /q/{tokenAndExt}", s.handleQR)
+	s.mux.HandleFunc("GET /qg/{tokenAndExt}", s.handleGroupQR)
 	s.mux.HandleFunc("GET /i/{token}", s.handleIcon)
 	s.mux.HandleFunc("GET /w/{token}", s.handleWebPathRedirect)
 	s.mux.HandleFunc("GET /w/{token}/{rest...}", s.handleWebPath)
@@ -191,6 +193,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/releases", s.handleAPIListReleases)
 	s.mux.HandleFunc("GET /api/v1/releases/{token}", s.handleAPIGetRelease)
 	s.mux.HandleFunc("DELETE /api/v1/releases/{token}", s.handleAPIDeleteRelease)
+	s.mux.HandleFunc("POST /api/v1/groups", s.handleAPICreateGroup)
+	s.mux.HandleFunc("GET /api/v1/groups", s.handleAPIListGroups)
+	s.mux.HandleFunc("GET /api/v1/groups/{token}", s.handleAPIGetGroup)
+	s.mux.HandleFunc("DELETE /api/v1/groups/{token}", s.handleAPIDeleteGroup)
 	s.mux.HandleFunc("GET /api/v1/stats", s.handleAPIStats)
 	s.mux.HandleFunc("POST /api/v1/gc", s.handleAPIGC)
 
@@ -200,6 +206,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /admin/login", s.handleAdminLogin)
 	s.mux.HandleFunc("POST /admin/logout", s.handleAdminLogout)
 	s.mux.HandleFunc("POST /admin/revoke/{token}", s.handleAdminRevoke)
+	s.mux.HandleFunc("POST /admin/groups/revoke/{token}", s.handleAdminRevokeGroup)
 	s.mux.HandleFunc("POST /admin/gc", s.handleAdminGC)
 
 	// Default catch-all returns 404 so root & unknown paths never enumerate releases.
@@ -306,6 +313,26 @@ func (s *Server) buildResponse(r *model.Release) model.ReleaseResponse {
 	return model.ReleaseResponse{
 		Release: *r,
 		URLs:    model.BuildURLs(r, s.cfg.BaseURL, s.cfg.PreviewDomain),
+	}
+}
+
+func (s *Server) buildGroupResponse(ctx context.Context, g *model.ReleaseGroup, activeOnly bool) model.ReleaseGroupResponse {
+	now := s.now()
+	rels := make([]model.ReleaseResponse, 0, len(g.ReleaseTokens))
+	for _, tok := range g.ReleaseTokens {
+		r, err := s.store.Get(ctx, tok)
+		if err != nil {
+			continue
+		}
+		if activeOnly && !r.IsActive(now) {
+			continue
+		}
+		rels = append(rels, s.buildResponse(r))
+	}
+	return model.ReleaseGroupResponse{
+		ReleaseGroup: *g,
+		URLs:         model.BuildGroupURLs(g.Token, s.cfg.BaseURL),
+		Releases:     rels,
 	}
 }
 

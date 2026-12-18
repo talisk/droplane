@@ -51,7 +51,19 @@ type UploadParams struct {
 	TFStatus    string
 	SPAFallback *bool
 	Resign      bool
+	Silent      bool
 	FilePath    string
+}
+
+// CreateGroupParams aggregates existing release tokens under one smart-routing group URL.
+type CreateGroupParams struct {
+	App     string   `json:"app,omitempty"`
+	AppName string   `json:"app_name,omitempty"`
+	Version string   `json:"version,omitempty"`
+	Notes   string   `json:"notes,omitempty"`
+	TTL     string   `json:"ttl,omitempty"`
+	Tokens  []string `json:"tokens"`
+	Silent  bool     `json:"silent,omitempty"`
 }
 
 // CreateRelease streams the artifact and metadata to POST /api/v1/releases.
@@ -71,6 +83,7 @@ func (c *Client) CreateRelease(ctx context.Context, p UploadParams) (*model.Rele
 			"ttl":          p.TTL,
 			"external_url": p.ExternalURL,
 			"tf_status":    p.TFStatus,
+			"silent":       p.Silent,
 		}
 		raw, _ := json.Marshal(payload)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/api/v1/releases", bytes.NewReader(raw))
@@ -113,6 +126,9 @@ func (c *Client) CreateRelease(ctx context.Context, p UploadParams) (*model.Rele
 		}
 		if p.Resign {
 			fields["resign"] = "true"
+		}
+		if p.Silent {
+			fields["silent"] = "true"
 		}
 		for k, v := range fields {
 			if err := writeField(k, v); err != nil {
@@ -274,4 +290,62 @@ func (c *Client) Stats(ctx context.Context) (map[string]any, error) {
 		return nil, err
 	}
 	return out, nil
+}
+
+// CreateGroup registers a multi-platform ReleaseGroup via POST /api/v1/groups.
+func (c *Client) CreateGroup(ctx context.Context, p CreateGroupParams) (*model.ReleaseGroupResponse, error) {
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/api/v1/groups", bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var apiErr struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(body, &apiErr)
+		if apiErr.Error != "" {
+			return nil, fmt.Errorf("create group HTTP %d: %s", resp.StatusCode, apiErr.Error)
+		}
+		return nil, fmt.Errorf("create group HTTP %d: %s", resp.StatusCode, string(body))
+	}
+	var out model.ReleaseGroupResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("decode group response: %w", err)
+	}
+	return &out, nil
+}
+
+// RevokeGroup revokes a release group (and optionally all child releases) via DELETE /api/v1/groups/{token}.
+func (c *Client) RevokeGroup(ctx context.Context, token string, revokeReleases bool) error {
+	endpoint := c.BaseURL + "/api/v1/groups/" + url.PathEscape(token)
+	if revokeReleases {
+		endpoint += "?revoke_releases=1"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return fmt.Errorf("revoke group HTTP %d: %s", resp.StatusCode, string(body))
+	}
+	return nil
 }

@@ -481,5 +481,111 @@ func TestAdminSessionAndStorageQuota(t *testing.T) {
 	}
 }
 
+func TestMultiPlatformReleaseGroupAndOSRouting(t *testing.T) {
+	srv, _ := newTestServer(t, nil)
+
+	// Upload Web + Android + iOS Ad-Hoc + iOS TrollStore silently
+	siteZip := makeZipBytes(t, map[string][]byte{"index.html": []byte("<h1>Web</h1>")})
+	wRec := multipartUpload(t, srv, "upload-only-token-0123456789", map[string]string{
+		"app": "omni", "kind": "web", "silent": "true",
+	}, "site.zip", siteZip)
+	if wRec.Code != http.StatusCreated {
+		t.Fatalf("web upload failed: %d %s", wRec.Code, wRec.Body.String())
+	}
+	var wRel model.ReleaseResponse
+	_ = json.Unmarshal(wRec.Body.Bytes(), &wRel)
+
+	adhocRec := multipartUpload(t, srv, "upload-only-token-0123456789", map[string]string{
+		"app": "omni", "kind": "ios-adhoc", "silent": "true",
+	}, "Omni.ipa", makeSyntheticIPA(t, true))
+	if adhocRec.Code != http.StatusCreated {
+		t.Fatalf("adhoc upload failed: %d %s", adhocRec.Code, adhocRec.Body.String())
+	}
+	var adhocRel model.ReleaseResponse
+	_ = json.Unmarshal(adhocRec.Body.Bytes(), &adhocRel)
+
+	trollRec := multipartUpload(t, srv, "upload-only-token-0123456789", map[string]string{
+		"app": "omni", "kind": "ios-trollstore", "silent": "true",
+	}, "Omni.tipa", makeSyntheticIPA(t, false))
+	if trollRec.Code != http.StatusCreated {
+		t.Fatalf("troll upload failed: %d %s", trollRec.Code, trollRec.Body.String())
+	}
+	var trollRel model.ReleaseResponse
+	_ = json.Unmarshal(trollRec.Body.Bytes(), &trollRel)
+
+	// Create unified group using upload-only token (least privilege supported)
+	grpPayload, _ := json.Marshal(map[string]any{
+		"app":     "omni",
+		"app_name": "OmniApp",
+		"version": "2.0.0",
+		"notes":   "All platforms",
+		"tokens":  []string{adhocRel.Token, trollRel.Token, wRel.Token},
+	})
+	gReq := httptest.NewRequest(http.MethodPost, "/api/v1/groups", bytes.NewReader(grpPayload))
+	gReq.Header.Set("Content-Type", "application/json")
+	gReq.Header.Set("Authorization", "Bearer upload-only-token-0123456789")
+	gRec := httptest.NewRecorder()
+	srv.ServeHTTP(gRec, gReq)
+	if gRec.Code != http.StatusCreated {
+		t.Fatalf("create group failed: %d %s", gRec.Code, gRec.Body.String())
+	}
+	var grp model.ReleaseGroupResponse
+	if err := json.Unmarshal(gRec.Body.Bytes(), &grp); err != nil {
+		t.Fatal(err)
+	}
+	if len(grp.Releases) != 3 || !strings.HasSuffix(grp.URLs.GroupURL, "/g/"+grp.Token) {
+		t.Fatalf("unexpected group response: %+v", grp)
+	}
+
+	// Group landing page contains all variants, OS routing script, and unescaped custom URL schemes
+	pageRec := httptest.NewRecorder()
+	srv.ServeHTTP(pageRec, httptest.NewRequest(http.MethodGet, "/g/"+grp.Token, nil))
+	if pageRec.Code != http.StatusOK {
+		t.Fatalf("group landing failed: %d", pageRec.Code)
+	}
+	body := pageRec.Body.String()
+	for _, want := range []string{"OmniApp", "itms-services://", "apple-magnifier://install?url=", "万能分流二维码", "iOS 相机直装码", "trollEligible"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("group landing missing %q", want)
+		}
+	}
+	if strings.Contains(body, "ZgotmplZ") {
+		t.Fatal("group landing contains escaped ZgotmplZ URL")
+	}
+
+	// Group QR PNG and SVG
+	qgRec := httptest.NewRecorder()
+	srv.ServeHTTP(qgRec, httptest.NewRequest(http.MethodGet, "/qg/"+grp.Token+".png", nil))
+	if qgRec.Code != http.StatusOK || qgRec.Header().Get("Content-Type") != "image/png" {
+		t.Fatalf("group QR PNG failed: %d", qgRec.Code)
+	}
+
+	// Single release landing page discovers sibling platforms and links back to parent group
+	trollPage := httptest.NewRecorder()
+	srv.ServeHTTP(trollPage, httptest.NewRequest(http.MethodGet, "/r/"+trollRel.Token, nil))
+	if trollPage.Code != http.StatusOK || !strings.Contains(trollPage.Body.String(), "/g/"+grp.Token) || !strings.Contains(trollPage.Body.String(), "iOS Ad-Hoc") {
+		t.Fatalf("single release page missing sibling/group navigation")
+	}
+
+	// Revoke group with revoke_releases=1 -> group & children return 410 Gone
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/v1/groups/"+grp.Token+"?revoke_releases=1", nil)
+	delReq.Header.Set("Authorization", "Bearer admin-secret-token-0123456789")
+	delRec := httptest.NewRecorder()
+	srv.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("delete group failed: %d %s", delRec.Code, delRec.Body.String())
+	}
+	afterGrp := httptest.NewRecorder()
+	srv.ServeHTTP(afterGrp, httptest.NewRequest(http.MethodGet, "/g/"+grp.Token, nil))
+	if afterGrp.Code != http.StatusGone {
+		t.Fatalf("expected 410 Gone for revoked group, got %d", afterGrp.Code)
+	}
+	afterChild := httptest.NewRecorder()
+	srv.ServeHTTP(afterChild, httptest.NewRequest(http.MethodGet, "/r/"+adhocRel.Token, nil))
+	if afterChild.Code != http.StatusGone {
+		t.Fatalf("expected 410 Gone for revoked child release, got %d", afterChild.Code)
+	}
+}
+
 var _ = io.Discard
 var _ = filepath.Join

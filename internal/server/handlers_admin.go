@@ -39,6 +39,11 @@ func (s *Server) handleAdminIndex(w http.ResponseWriter, r *http.Request) {
 	for _, item := range releases {
 		rows = append(rows, s.buildResponse(item))
 	}
+	groups, _ := s.store.ListGroups(r.Context(), appFilter, includeClosed, 50)
+	groupRows := make([]model.ReleaseGroupResponse, 0, len(groups))
+	for _, g := range groups {
+		groupRows = append(groupRows, s.buildGroupResponse(r.Context(), g, !includeClosed))
+	}
 	st, _ := s.store.Stats(r.Context(), s.now())
 	var usagePct float64
 	if s.cfg.MaxStorageBytes > 0 {
@@ -51,6 +56,7 @@ func (s *Server) handleAdminIndex(w http.ResponseWriter, r *http.Request) {
 	_ = s.tmpl.ExecuteTemplate(w, "admin.html", map[string]any{
 		"Authenticated":   true,
 		"Releases":        rows,
+		"Groups":          groupRows,
 		"Stats":           st,
 		"MaxStorageBytes": s.cfg.MaxStorageBytes,
 		"UsagePct":        usagePct,
@@ -112,6 +118,20 @@ func (s *Server) handleAdminRevoke(w http.ResponseWriter, r *http.Request) {
 		_ = os.RemoveAll(s.artifactDir(token))
 	}
 	http.Redirect(w, r, "/admin?msg=revoked", http.StatusSeeOther)
+}
+
+func (s *Server) handleAdminRevokeGroup(w http.ResponseWriter, r *http.Request) {
+	if !s.isAdminSession(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	token, ok := model.NormalizeToken(r.PathValue("token"))
+	if !ok {
+		http.Redirect(w, r, "/admin?msg=invalid+group+token", http.StatusSeeOther)
+		return
+	}
+	_ = s.store.RevokeGroup(r.Context(), token, s.now())
+	http.Redirect(w, r, "/admin?msg=group+revoked", http.StatusSeeOther)
 }
 
 func (s *Server) handleAdminGC(w http.ResponseWriter, r *http.Request) {

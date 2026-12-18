@@ -5,13 +5,14 @@ description: Build, package, sign (iOS Ad-Hoc / TestFlight / TrollStore), and pu
 
 # Droplane Artifact Publisher Skill
 
-Use this skill when the user wants to publish a build artifact from the current project to a self-hosted **Droplane** server for public QA / acceptance:
+Use this skill when the user wants to publish build artifacts from the current project to a self-hosted **Droplane** server for public QA / acceptance:
+- **Multi-OS Unified Release Hub (`bundle` / `/g/<group_token>`)** (**Preferred whenever publishing multiple platforms or multiple iOS install methods!**): Publishes all available build variants (Web + Android + iOS Ad-Hoc + iOS TestFlight + iOS TrollStore) together under **one smart OS-routing landing page & universal QR code** (`/g/<group_token>` & `/qg/<group_token>.png`). Any device (iOS 17.1+/18+/26+/27+, legacy iOS 14–17.0 TrollStore, Android, or Desktop) automatically gets routed to its compatible install method, while also providing direct per-platform links & QR codes!
 - **Web** static sites / SPAs (Vite, Next.js static export, Nuxt, Vue, React, Flutter Web) → live wildcard-subdomain preview URL + QR code
 - **Android** `.apk` → public acceptance page + QR code direct install
-- **iOS** in any of three modes:
-  - `adhoc` (**Recommended for modern iOS 17.1+ / 18+ / 26+ / 27+ iPhones with registered UDID**): Apple Developer Ad-Hoc OTA (`itms-services://?action=download-manifest&url=...`) → iPhone Camera scans the **iOS Direct-Install QR** and pops up **"Open in iTunes"** for direct one-tap install (skips the landing page). Auto-signs `.xcarchive` / `.ipa` natively on macOS, or optionally via server `zsign`.
-  - `testflight` (**Recommended for any iPhone without registering UDIDs**): Exports & uploads via `xcrun altool` (App Store Connect API `.p8` key) and publishes a unified TestFlight acceptance card + direct QR code.
-  - `trollstore` (**ONLY for iOS 14.0–17.0 devices with TrollStore installed & "URL Scheme Enabled" ON**): Strips expiring `embedded.mobileprovision`, preserves entitlements, ad-hoc pseudo-signs `.tipa`, and serves `apple-magnifier://install?url=...`. **Never default to `trollstore` for modern iOS 17.1+ / 18+ / 26+ / 27+ devices** — `apple-magnifier://` will simply open Apple's stock Magnifier app on devices without TrollStore.
+- **iOS** in any of three modes (and can be published **simultaneously** in one bundle!):
+  - `adhoc` (modern iOS 16–27 iPhones with registered UDID): Apple Developer Ad-Hoc OTA (`itms-services://?action=download-manifest&url=...`) → iPhone Camera scans the **iOS Direct-Install QR** and pops up **"Open in iTunes"** for direct one-tap install (skips the landing page).
+  - `testflight` (any modern iPhone without registering UDIDs): Exports & uploads via `xcrun altool` (App Store Connect API `.p8` key) and publishes a unified TestFlight card + direct QR code.
+  - `trollstore` (iOS 14.0–17.0 devices with TrollStore installed & "URL Scheme Enabled" ON): Strips `embedded.mobileprovision`, preserves entitlements, ad-hoc pseudo-signs `.tipa`, and serves `apple-magnifier://install?url=...`. On iOS 17.1+ / 18+ / 26+ / 27+ devices without TrollStore, the OS-routing hub automatically hides/warns on TrollStore and recommends Ad-Hoc / TestFlight / Web instead.
 
 ## Security & Secret Rules
 
@@ -91,32 +92,37 @@ Check `.droplane.yaml` if present, then locate or build the artifact:
 - **Android**:
   - Build commands: `./gradlew assembleRelease` (or `assembleDebug`), `flutter build apk --release`
   - Common output paths: `app/build/outputs/apk/`, `build/app/outputs/flutter-apk/`
-- **iOS**:
-  - If the user did **not** explicitly specify `adhoc`, `testflight`, or `trollstore` (and `.droplane.yaml` does not fix `ios.default_mode`), use **`ask_question` / `AskUserQuestion`** to confirm the target device & mode:
-    - `(Recommended) Ad-Hoc OTA (itms-services:// direct install QR — works on modern iOS 17.1+ / 18+ / 26+ / 27+ iPhones whose UDID is in your Apple Developer Ad-Hoc profile)`
-    - `TestFlight (works on any modern iPhone without collecting UDIDs; requires App Store Connect upload)`
-    - `TrollStore (.tipa — ONLY for iOS 14.0–17.0 devices with TrollStore installed and URL Scheme Enabled)`
+- **iOS & Multi-Platform Strategy**:
+  - **Whenever multiple platforms OR multiple iOS install methods are available** (e.g. Web + Android + iOS Ad-Hoc + iOS TrollStore + TestFlight), **publish ALL compatible variants together as a single Multi-OS Bundle** (`droplane publish bundle ...`, or upload each with `silent=true` and aggregate with `POST /api/v1/groups`)! That way **any device** scanning the universal QR (`/g/<group_token>`) automatically detects its OS & iOS version and presents the working installation button immediately.
+  - When publishing iOS builds: if Ad-Hoc signing credentials/profile are available on macOS AND TrollStore is also useful for legacy iOS 14–17.0 devices, publish **both** `--ios-adhoc` and `--ios-trollstore` (plus `--ios-testflight-url` if configured) into one bundle! If only one iOS mode can be built or the user hasn't specified, use **`ask_question` / `AskUserQuestion`** to confirm which variants to include (recommending `Ad-Hoc OTA` / `TestFlight` for modern iOS 17.1+ / 18+ / 26+ / 27+ devices, and optional `TrollStore` for iOS 14.0–17.0).
 
 ### 4A. Publish with `droplane` CLI (Preferred)
 
-Always pass `--json` (for clean parsing). For **all iOS releases**, ALWAYS pass BOTH `--qr-install-out` (**iOS Camera Direct-Install QR** encoding `itms-services://` / TestFlight / `apple-magnifier://`) AND `--qr-out` (landing page QR):
+Always pass `--json` (for clean parsing):
 
 ```bash
-# Web preview
+# Multi-OS / Multi-Variant Bundle (Recommended when publishing >=2 targets — one OS-routing hub + all QR codes!)
+droplane publish bundle --app <slug> --version 1.0.0 --ttl 7d --notes "<summary>" \
+  --web ./dist \
+  --android ./path/to/app-release.apk \
+  --ios-adhoc ./build/App.xcarchive \
+  --ios-trollstore ./build/App.xcarchive \
+  --ios-testflight-url https://testflight.apple.com/join/<code> --skip-asc-upload \
+  --qr-out /tmp/droplane-qr-hub.png \
+  --qr-ios-out /tmp/droplane-qr-ios-install.png \
+  --json
+
+# Or combine already-uploaded release tokens into a unified OS-routing hub:
+droplane group create --app <slug> --version 1.0.0 --tokens "<tok1>,<tok2>,<tok3>" \
+  --qr-out /tmp/droplane-qr-hub.png --json
+
+# Single-target publishes (also pass --qr-install-out for iOS so iPhone Camera scans iTunes OTA directly!)
 droplane publish web ./dist --app <slug> --ttl 7d --notes "<summary>" --qr-out /tmp/droplane-qr.png --json
-
-# Android APK
 droplane publish android ./path/to/app-release.apk --app <slug> --ttl 7d --notes "<summary>" --qr-out /tmp/droplane-qr.png --json
-
-# iOS Ad-Hoc OTA (iOS Camera direct-install QR via itms-services:// iTunes OTA + landing QR)
 droplane publish ios ./build/App.xcarchive --mode adhoc --app <slug> --ttl 7d --notes "<summary>" \
   --qr-install-out /tmp/droplane-qr-ios-install.png --qr-out /tmp/droplane-qr-landing.png --json
-
-# iOS TestFlight (direct TestFlight QR + landing QR)
 droplane publish ios ./build/App.xcarchive --mode testflight --tf-url https://testflight.apple.com/join/<code> --app <slug> --ttl 14d --notes "<summary>" \
   --qr-install-out /tmp/droplane-qr-ios-install.png --qr-out /tmp/droplane-qr-landing.png --json
-
-# iOS TrollStore (iOS 14.0–17.0 TrollStore devices ONLY)
 droplane publish ios ./build/App.xcarchive --mode trollstore --app <slug> --ttl 7d --notes "<summary>" \
   --qr-install-out /tmp/droplane-qr-ios-install.png --qr-out /tmp/droplane-qr-landing.png --json
 ```
@@ -174,27 +180,38 @@ curl -fsS -X POST "${DROPLANE_SERVER}/api/v1/releases" \
   -H "Authorization: Bearer ${DROPLANE_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{"app":"<slug>","kind":"ios-testflight","version":"1.0.0","build_number":"1","ttl":"14d","notes":"<summary>","external_url":"https://testflight.apple.com/join/<code>"}'
+
+# 6) Combine multiple uploaded release tokens into ONE Multi-OS Smart-Routing Hub (/g/<group_token>):
+#    (Tip: pass -F "silent=true" or "silent":true on steps 1-5 so only the unified group fires a notification)
+curl -fsS -X POST "${DROPLANE_SERVER}/api/v1/groups" \
+  -H "Authorization: Bearer ${DROPLANE_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"app":"<slug>","version":"1.0.0","notes":"<summary>","tokens":["<tok1>","<tok2>","<tok3>"]}'
 ```
 
 ### 5. Present Acceptance Summary
 
 Parse the JSON response and report clearly:
-1. **iOS Direct-Install QR Code (for all iOS modes — show FIRST!)**:
+1. **Multi-OS Smart-Routing Hub (when a bundle/group was created — show FIRST!)**:
+   - **Unified Routing URL**: `urls.group_url` (`.../g/<group_token>`) — any device (iOS 17.1+/27+, legacy iOS 14–17.0 TrollStore, Android, Desktop) automatically gets routed to its compatible install button.
+   - **Universal Hub QR**: `urls.qr_png_url` (`.../qg/<group_token>.png`, plus embed `/tmp/droplane-qr-hub.png` if generated locally).
+2. **iOS Direct-Install QR Code (for all iOS releases)**:
    - Remote PNG URL: `urls.qr_install_png_url` (`.../q/<token>.png?target=install`)
-   - Local PNG embed: `/tmp/droplane-qr-ios-install.png` (if generated via `--qr-install-out` and supported by the UI)
+   - Local PNG embed: `/tmp/droplane-qr-ios-install.png` (if generated via `--qr-install-out` / `--qr-ios-out` and supported by the UI)
    - Encodes `urls.install_url`:
      - `ios-adhoc`: `itms-services://?action=download-manifest&url=...` — iPhone native Camera scans it and shows **"Open in iTunes"** for direct one-tap OTA installation (skips the landing page).
      - `ios-testflight`: `https://testflight.apple.com/join/...` — opens TestFlight directly.
      - `ios-trollstore`: `apple-magnifier://install?url=...` — opens TrollStore directly ONLY on iOS 14.0–17.0 devices with TrollStore installed and **URL Scheme Enabled**.
-2. **Acceptance Landing URL & QR Code**: `urls.landing_url`, `urls.qr_png_url` (and `urls.web_preview_url` for Web, plus embed `/tmp/droplane-qr-landing.png` / `/tmp/droplane-qr.png`).
-3. **Artifact Metadata**: platform mode, version/build, bundle ID / package, file size, SHA-256 prefix, and expiration time (`expires_at`).
-4. **Platform-specific tip**:
-   - *iOS Ad-Hoc*: Scan the **iOS Direct-Install QR** with iPhone Camera (or open landing page in Safari); iOS 16+ requires Developer Mode enabled once; device UDID must be in the Ad-Hoc profile (`meta.provisioned_device_count` devices included).
-   - *iOS TestFlight*: Tap TestFlight link (note Apple processing may take a few minutes for newly uploaded builds).
-   - *iOS TrollStore*: Requires a TrollStore-supported device (iOS 14.0–17.0) with **TrollStore → Settings → URL Scheme Enabled** ON (run **Rebuild Icon Cache** if it opens stock Magnifier); on iOS 17.1+ / 18+ / 26+ / 27+ devices without TrollStore, publish with `--mode adhoc` or `--mode testflight` instead.
+3. **Per-Platform Direct URLs & QR Codes**: list every published variant's `urls.landing_url`, `urls.qr_png_url`, `urls.qr_install_png_url` (and `urls.web_preview_url` for Web).
+4. **Artifact Metadata**: platform modes included, version/build, bundle ID / package, file size, SHA-256 prefix, and expiration time (`expires_at`).
+5. **Platform-specific tip**:
+   - *Modern iOS (17.1+ / 18+ / 26+ / 27+)*: Scan the **Universal Hub QR** or **iOS Ad-Hoc Direct-Install QR** (`itms-services://`) with iPhone Camera; iOS 16+ requires Developer Mode enabled once; device UDID must be in the Ad-Hoc profile (`meta.provisioned_device_count` devices included), or use TestFlight.
+   - *Legacy iOS TrollStore (14.0–17.0 ONLY)*: Requires **TrollStore → Settings → URL Scheme Enabled** ON (run **Rebuild Icon Cache** if it opens stock Magnifier); otherwise download `.tipa` via the landing page and share to TrollStore.
+   - *Android*: Open in system browser and allow installing unknown apps.
 
 ### 6. Lifecycle Management (Admin Token Only)
 
 - List recent releases: `droplane list --app <slug>` (or `GET ${DROPLANE_SERVER}/api/v1/releases`)
-- Immediately revoke & delete a preview: `droplane revoke <token>` (or `DELETE ${DROPLANE_SERVER}/api/v1/releases/<token>`)
+- Revoke a single release: `droplane revoke <token>` (or `DELETE ${DROPLANE_SERVER}/api/v1/releases/<token>`)
+- Revoke a release group (and optionally all child releases): `droplane group revoke --revoke-releases <group-token>` (or `DELETE ${DROPLANE_SERVER}/api/v1/groups/<group-token>?revoke_releases=1`)
 - Check server storage quota: `droplane stats` (or `GET ${DROPLANE_SERVER}/api/v1/stats`)

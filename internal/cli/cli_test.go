@@ -169,6 +169,51 @@ func TestCLIEndToEnd_AllModes(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("CLI revoke failed: %s", stderr.String())
 	}
+
+	// 6. Publish multi-platform bundle (Web + iOS Ad-Hoc + iOS TrollStore + TestFlight) in one command
+	bundleHubQR := filepath.Join(t.TempDir(), "hub-qr.png")
+	bundleIOSQR := filepath.Join(t.TempDir(), "ios-qr.png")
+	stdout.Reset()
+	stderr.Reset()
+	code = Run([]string{
+		"publish", "bundle",
+		"--server", baseURL,
+		"--token", adminTok,
+		"--app", "cli-bundle",
+		"--version", "3.0.0",
+		"--notes", "Multi-OS release",
+		"--web", webDir,
+		"--ios-adhoc", ipaPath,
+		"--ios-trollstore", tipaPath,
+		"--ios-testflight-url", "https://testflight.apple.com/join/BundleTF",
+		"--skip-asc-upload",
+		"--qr-out", bundleHubQR,
+		"--qr-ios-out", bundleIOSQR,
+		"--json",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("CLI publish bundle failed (code=%d): stderr=%s", code, stderr.String())
+	}
+	var bundleRes model.ReleaseGroupResponse
+	if err := json.Unmarshal(stdout.Bytes(), &bundleRes); err != nil {
+		t.Fatalf("decode bundle json: %v\n%s", err, stdout.String())
+	}
+	if len(bundleRes.Releases) != 4 || !strings.Contains(bundleRes.URLs.GroupURL, "/g/") {
+		t.Fatalf("unexpected bundle group response: %+v", bundleRes)
+	}
+	if fi, err := os.Stat(bundleHubQR); err != nil || fi.Size() == 0 {
+		t.Fatalf("expected hub QR PNG at %s", bundleHubQR)
+	}
+	if fi, err := os.Stat(bundleIOSQR); err != nil || fi.Size() == 0 {
+		t.Fatalf("expected iOS direct-install QR PNG at %s", bundleIOSQR)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = Run([]string{"group", "revoke", "--server", baseURL, "--token", adminTok, "--revoke-releases", bundleRes.Token}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("CLI group revoke failed: %s", stderr.String())
+	}
 }
 
 func writeSyntheticIPAToFile(t *testing.T, outPath string, withAdHoc bool) {

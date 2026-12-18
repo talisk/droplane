@@ -51,6 +51,37 @@ func (s *Server) lookupActiveRelease(w http.ResponseWriter, r *http.Request, raw
 	return rel, true
 }
 
+type groupReleaseView struct {
+	Release      model.Release
+	URLs         model.ReleaseURLs
+	InstallHref  template.URL
+	QRInstallSVG template.HTML
+	IsWeb        bool
+	IsAndroid    bool
+	IsAdHoc      bool
+	IsTroll      bool
+	IsTF         bool
+}
+
+func (s *Server) makeReleaseView(rel *model.Release, includeInstallQR bool) groupReleaseView {
+	urls := model.BuildURLs(rel, s.cfg.BaseURL, s.cfg.PreviewDomain)
+	var qrInstallSVG string
+	if includeInstallQR && urls.InstallURL != "" {
+		qrInstallSVG, _ = artifact.GenerateQRSVG(urls.InstallURL)
+	}
+	return groupReleaseView{
+		Release:      *rel,
+		URLs:         urls,
+		InstallHref:  template.URL(urls.InstallURL),
+		QRInstallSVG: template.HTML(qrInstallSVG),
+		IsWeb:        rel.Kind == model.KindWeb,
+		IsAndroid:    rel.Kind == model.KindAndroid,
+		IsAdHoc:      rel.Kind == model.KindIOSAdHoc,
+		IsTroll:      rel.Kind == model.KindIOSTrollStore,
+		IsTF:         rel.Kind == model.KindIOSTestFlight,
+	}
+}
+
 func (s *Server) handleLanding(w http.ResponseWriter, r *http.Request) {
 	rel, ok := s.lookupActiveRelease(w, r, r.PathValue("token"), true)
 	if !ok {
@@ -64,21 +95,164 @@ func (s *Server) handleLanding(w http.ResponseWriter, r *http.Request) {
 		qrInstallSVG, _ = artifact.GenerateQRSVG(urls.InstallURL)
 	}
 
+	var (
+		parentGroupURL string
+		siblings       []groupReleaseView
+	)
+	if grp, err := s.store.FindGroupByReleaseToken(r.Context(), rel.Token, s.now()); err == nil && grp != nil {
+		parentGroupURL = model.BuildGroupURLs(grp.Token, s.cfg.BaseURL).GroupURL
+		now := s.now()
+		for _, tok := range grp.ReleaseTokens {
+			if tok == rel.Token {
+				continue
+			}
+			sib, err := s.store.Get(r.Context(), tok)
+			if err == nil && sib.IsActive(now) {
+				siblings = append(siblings, s.makeReleaseView(sib, false))
+			}
+		}
+	}
+
 	data := map[string]any{
-		"Release":      rel,
-		"URLs":         urls,
-		"InstallHref":  template.URL(urls.InstallURL),
-		"QRSVG":        template.HTML(qrSVG),
-		"QRInstallSVG": template.HTML(qrInstallSVG),
-		"IsWeb":        rel.Kind == model.KindWeb,
-		"IsAndroid":    rel.Kind == model.KindAndroid,
-		"IsAdHoc":      rel.Kind == model.KindIOSAdHoc,
-		"IsTroll":      rel.Kind == model.KindIOSTrollStore,
-		"IsTF":         rel.Kind == model.KindIOSTestFlight,
+		"Release":        rel,
+		"URLs":           urls,
+		"InstallHref":    template.URL(urls.InstallURL),
+		"QRSVG":          template.HTML(qrSVG),
+		"QRInstallSVG":   template.HTML(qrInstallSVG),
+		"ParentGroupURL": parentGroupURL,
+		"Siblings":       siblings,
+		"IsWeb":          rel.Kind == model.KindWeb,
+		"IsAndroid":      rel.Kind == model.KindAndroid,
+		"IsAdHoc":        rel.Kind == model.KindIOSAdHoc,
+		"IsTroll":        rel.Kind == model.KindIOSTrollStore,
+		"IsTF":           rel.Kind == model.KindIOSTestFlight,
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = s.tmpl.ExecuteTemplate(w, "landing.html", data)
+}
+
+func (s *Server) lookupActiveGroup(w http.ResponseWriter, r *http.Request, rawToken string, renderHTML bool) (*model.ReleaseGroup, []groupReleaseView, bool) {
+	token, ok := model.NormalizeToken(rawToken)
+	if !ok {
+		http.NotFound(w, r)
+		return nil, nil, false
+	}
+	grp, err := s.store.GetGroup(r.Context(), token)
+	if errors.Is(err, store.ErrNotFound) {
+		http.NotFound(w, r)
+		return nil, nil, false
+	}
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return nil, nil, false
+	}
+	now := s.now()
+	if !grp.IsActive(now) {
+		setPublicPrivacyHeaders(w)
+		if renderHTML {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusGone)
+			_ = s.tmpl.ExecuteTemplate(w, "gone.html", map[string]any{
+				"Revoked": grp.RevokedAt != nil,
+			})
+		} else {
+			http.Error(w, "release group expired or revoked", http.StatusGone)
+		}
+		return nil, nil, false
+	}
+
+	var items []groupReleaseView
+	for _, tok := range grp.ReleaseTokens {
+		rel, err := s.store.Get(r.Context(), tok)
+		if err != nil || !rel.IsActive(now) {
+			continue
+		}
+		items = append(items, s.makeReleaseView(rel, true))
+	}
+	if len(items) == 0 {
+		setPublicPrivacyHeaders(w)
+		if renderHTML {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusGone)
+			_ = s.tmpl.ExecuteTemplate(w, "gone.html", map[string]any{
+				"Revoked": true,
+			})
+		} else {
+			http.Error(w, "all releases in group expired or revoked", http.StatusGone)
+		}
+		return nil, nil, false
+	}
+	return grp, items, true
+}
+
+func (s *Server) handleGroupLanding(w http.ResponseWriter, r *http.Request) {
+	grp, items, ok := s.lookupActiveGroup(w, r, r.PathValue("token"), true)
+	if !ok {
+		return
+	}
+	setPublicPrivacyHeaders(w)
+	gURLs := model.BuildGroupURLs(grp.Token, s.cfg.BaseURL)
+	groupQRSVG, _ := artifact.GenerateQRSVG(gURLs.GroupURL)
+
+	var iconURL string
+	for _, item := range items {
+		if item.URLs.IconURL != "" {
+			iconURL = item.URLs.IconURL
+			break
+		}
+	}
+
+	data := map[string]any{
+		"Group":      grp,
+		"GroupURLs":  gURLs,
+		"GroupQRSVG": template.HTML(groupQRSVG),
+		"IconURL":    iconURL,
+		"Items":      items,
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = s.tmpl.ExecuteTemplate(w, "group.html", data)
+}
+
+func (s *Server) handleGroupQR(w http.ResponseWriter, r *http.Request) {
+	raw := r.PathValue("tokenAndExt")
+	var tokenPart, ext string
+	switch {
+	case strings.HasSuffix(raw, ".png"):
+		tokenPart = strings.TrimSuffix(raw, ".png")
+		ext = "png"
+	case strings.HasSuffix(raw, ".svg"):
+		tokenPart = strings.TrimSuffix(raw, ".svg")
+		ext = "svg"
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	grp, _, ok := s.lookupActiveGroup(w, r, tokenPart, false)
+	if !ok {
+		return
+	}
+	target := model.BuildGroupURLs(grp.Token, s.cfg.BaseURL).GroupURL
+	setPublicPrivacyHeaders(w)
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	if ext == "svg" {
+		svg, err := artifact.GenerateQRSVG(target)
+		if err != nil {
+			http.Error(w, "failed to render qr", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+		_, _ = w.Write([]byte(svg))
+		return
+	}
+	pngBytes, err := artifact.GenerateQRPNG(target, 320)
+	if err != nil {
+		http.Error(w, "failed to render qr", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	_, _ = w.Write(pngBytes)
 }
 
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {

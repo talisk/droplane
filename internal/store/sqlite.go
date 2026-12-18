@@ -94,6 +94,19 @@ CREATE TABLE IF NOT EXISTS releases (
 CREATE INDEX IF NOT EXISTS idx_releases_app_created ON releases(app_slug, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_releases_created ON releases(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_releases_expires ON releases(expires_at);
+CREATE TABLE IF NOT EXISTS release_groups (
+	token TEXT PRIMARY KEY,
+	app_slug TEXT NOT NULL,
+	app_name TEXT NOT NULL,
+	version TEXT NOT NULL DEFAULT '',
+	notes TEXT NOT NULL DEFAULT '',
+	release_tokens_json TEXT NOT NULL DEFAULT '[]',
+	created_at INTEGER NOT NULL,
+	expires_at INTEGER,
+	revoked_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_groups_app_created ON release_groups(app_slug, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_groups_created ON release_groups(created_at DESC);
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("migrate schema: %w", err)
@@ -342,4 +355,161 @@ func scanRelease(s scanner) (*model.Release, error) {
 		_ = json.Unmarshal([]byte(metaJSON), &r.Meta)
 	}
 	return &r, nil
+}
+
+// CreateGroup inserts a new multi-platform release group record.
+func (s *Store) CreateGroup(ctx context.Context, g *model.ReleaseGroup) error {
+	tokensJSON, err := json.Marshal(g.ReleaseTokens)
+	if err != nil {
+		return fmt.Errorf("marshal release_tokens: %w", err)
+	}
+	var expiresAt sql.NullInt64
+	if g.ExpiresAt != nil {
+		expiresAt = sql.NullInt64{Int64: g.ExpiresAt.UTC().Unix(), Valid: true}
+	}
+	var revokedAt sql.NullInt64
+	if g.RevokedAt != nil {
+		revokedAt = sql.NullInt64{Int64: g.RevokedAt.UTC().Unix(), Valid: true}
+	}
+	const q = `
+INSERT INTO release_groups (
+	token, app_slug, app_name, version, notes, release_tokens_json, created_at, expires_at, revoked_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+`
+	if _, err := s.db.ExecContext(ctx, q,
+		g.Token, g.AppSlug, g.AppName, g.Version, g.Notes, string(tokensJSON),
+		g.CreatedAt.UTC().Unix(), expiresAt, revokedAt,
+	); err != nil {
+		return fmt.Errorf("insert release group: %w", err)
+	}
+	return nil
+}
+
+// GetGroup fetches a release group by token.
+func (s *Store) GetGroup(ctx context.Context, token string) (*model.ReleaseGroup, error) {
+	const q = `
+SELECT token, app_slug, app_name, version, notes, release_tokens_json, created_at, expires_at, revoked_at
+FROM release_groups
+WHERE token = ?
+`
+	g, err := scanGroup(s.db.QueryRowContext(ctx, q, token))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return g, err
+}
+
+// ListGroups returns release groups ordered newest first.
+func (s *Store) ListGroups(ctx context.Context, appSlug string, includeClosed bool, limit int) ([]*model.ReleaseGroup, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	query := `
+SELECT token, app_slug, app_name, version, notes, release_tokens_json, created_at, expires_at, revoked_at
+FROM release_groups
+WHERE 1=1
+`
+	var args []any
+	if appSlug != "" {
+		query += " AND app_slug = ?"
+		args = append(args, appSlug)
+	}
+	if !includeClosed {
+		nowUnix := time.Now().UTC().Unix()
+		query += " AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)"
+		args = append(args, nowUnix)
+	}
+	query += " ORDER BY created_at DESC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list release groups: %w", err)
+	}
+	defer rows.Close()
+	var out []*model.ReleaseGroup
+	for rows.Next() {
+		g, err := scanGroup(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+// FindGroupByReleaseToken locates the newest active group containing releaseToken.
+func (s *Store) FindGroupByReleaseToken(ctx context.Context, releaseToken string, now time.Time) (*model.ReleaseGroup, error) {
+	const q = `
+SELECT token, app_slug, app_name, version, notes, release_tokens_json, created_at, expires_at, revoked_at
+FROM release_groups
+WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) AND release_tokens_json LIKE ?
+ORDER BY created_at DESC
+LIMIT 10
+`
+	rows, err := s.db.QueryContext(ctx, q, now.UTC().Unix(), `%"`+releaseToken+`"%`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		g, err := scanGroup(rows)
+		if err != nil {
+			return nil, err
+		}
+		for _, tok := range g.ReleaseTokens {
+			if tok == releaseToken {
+				return g, nil
+			}
+		}
+	}
+	return nil, ErrNotFound
+}
+
+// RevokeGroup marks a release group as revoked.
+func (s *Store) RevokeGroup(ctx context.Context, token string, at time.Time) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE release_groups SET revoked_at = ? WHERE token = ? AND revoked_at IS NULL`,
+		at.UTC().Unix(), token,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		if _, err := s.GetGroup(ctx, token); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func scanGroup(s scanner) (*model.ReleaseGroup, error) {
+	var (
+		g          model.ReleaseGroup
+		tokensJSON string
+		createdAt  int64
+		expiresAt  sql.NullInt64
+		revokedAt  sql.NullInt64
+	)
+	err := s.Scan(
+		&g.Token, &g.AppSlug, &g.AppName, &g.Version, &g.Notes, &tokensJSON,
+		&createdAt, &expiresAt, &revokedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	g.CreatedAt = time.Unix(createdAt, 0).UTC()
+	if expiresAt.Valid {
+		t := time.Unix(expiresAt.Int64, 0).UTC()
+		g.ExpiresAt = &t
+	}
+	if revokedAt.Valid {
+		t := time.Unix(revokedAt.Int64, 0).UTC()
+		g.RevokedAt = &t
+	}
+	if tokensJSON != "" {
+		_ = json.Unmarshal([]byte(tokensJSON), &g.ReleaseTokens)
+	}
+	return &g, nil
 }

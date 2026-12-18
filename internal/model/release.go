@@ -121,6 +121,55 @@ type ReleaseResponse struct {
 	URLs ReleaseURLs `json:"urls"`
 }
 
+// ReleaseGroup aggregates multiple platform/mode releases (e.g. Web + Android + iOS Ad-Hoc/TestFlight/TrollStore)
+// under one smart-routing landing page (/g/<token>) and universal QR code (/qg/<token>.png).
+type ReleaseGroup struct {
+	Token         string     `json:"token"`
+	AppSlug       string     `json:"app_slug"`
+	AppName       string     `json:"app_name"`
+	Version       string     `json:"version,omitempty"`
+	Notes         string     `json:"notes,omitempty"`
+	ReleaseTokens []string   `json:"release_tokens"`
+	CreatedAt     time.Time  `json:"created_at"`
+	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+	RevokedAt     *time.Time `json:"revoked_at,omitempty"`
+}
+
+// IsActive reports whether the release group has not been revoked or expired.
+func (g *ReleaseGroup) IsActive(now time.Time) bool {
+	if g.RevokedAt != nil {
+		return false
+	}
+	if g.ExpiresAt != nil && !g.ExpiresAt.After(now) {
+		return false
+	}
+	return true
+}
+
+// GroupURLs holds computed public URLs for a ReleaseGroup.
+type GroupURLs struct {
+	GroupURL string `json:"group_url"`
+	QRPNGURL string `json:"qr_png_url"`
+	QRSVGURL string `json:"qr_svg_url"`
+}
+
+// ReleaseGroupResponse combines a ReleaseGroup with its URLs and resolved child releases.
+type ReleaseGroupResponse struct {
+	ReleaseGroup
+	URLs     GroupURLs         `json:"urls"`
+	Releases []ReleaseResponse `json:"releases"`
+}
+
+// BuildGroupURLs derives public URLs for a ReleaseGroup.
+func BuildGroupURLs(token, baseURL string) GroupURLs {
+	base := strings.TrimRight(baseURL, "/")
+	return GroupURLs{
+		GroupURL: fmt.Sprintf("%s/g/%s", base, token),
+		QRPNGURL: fmt.Sprintf("%s/qg/%s.png", base, token),
+		QRSVGURL: fmt.Sprintf("%s/qg/%s.svg", base, token),
+	}
+}
+
 // BuildURLs derives all public endpoints for a release.
 func BuildURLs(r *Release, baseURL, previewDomain string) ReleaseURLs {
 	base := strings.TrimRight(baseURL, "/")

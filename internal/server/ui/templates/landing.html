@@ -18,6 +18,8 @@
       检测到内置浏览器（微信 / 企微 / 钉钉 / QQ / 飞书）。请点击右上角 <strong>···</strong> 选择 <strong>在 Safari / 外部浏览器中打开</strong> 再安装。
     </div>
 
+    <div id="os-warn-banner" class="banner hidden"></div>
+
     <div class="card">
       <div class="header">
         {{if .URLs.IconURL}}
@@ -133,6 +135,22 @@
         {{end}}
       </div>
 
+      {{if .ParentGroupURL}}
+      <div class="sibling-bar">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <span class="notes-title" style="margin:0;">同版本其他平台 / 安装方式</span>
+          <a href="{{.ParentGroupURL}}" style="font-size:12px;color:var(--accent);font-weight:600;text-decoration:none;">进入多端智能分流页 →</a>
+        </div>
+        {{if .Siblings}}
+        <div class="sibling-chips">
+          {{range .Siblings}}
+            <a class="sibling-chip" href="{{.URLs.LandingURL}}" data-sib-kind="{{.Release.Kind}}">{{.Release.Kind.Label}}</a>
+          {{end}}
+        </div>
+        {{end}}
+      </div>
+      {{end}}
+
       <div class="meta-grid">
         <div class="meta-item">
           <div class="meta-label">发布时间</div>
@@ -198,6 +216,31 @@
       if (/MicroMessenger|wxwork|DingTalk|Lark|QQ\//i.test(ua)) {
         var el = document.getElementById("inapp-banner");
         if (el) el.classList.remove("hidden");
+      }
+
+      var kind = "{{.Release.Kind}}";
+      var groupUrl = "{{.ParentGroupURL}}";
+      var isAndroid = /Android/i.test(ua);
+      var isIOS = /iPhone|iPad|iPod/i.test(ua) || (/Macintosh/i.test(ua) && (navigator.maxTouchPoints || 0) > 1);
+      var iosMajor = 0, iosMinor = 0;
+      if (isIOS) {
+        var m = ua.match(/OS (\d+)[_.](\d+)/) || ua.match(/Version\/(\d+)\.(\d+)/);
+        if (m) { iosMajor = parseInt(m[1], 10); iosMinor = parseInt(m[2], 10); }
+      }
+      var trollEligible = isIOS && iosMajor >= 14 && (iosMajor < 17 || (iosMajor === 17 && iosMinor === 0));
+      var warn = document.getElementById("os-warn-banner");
+      if (warn) {
+        var suffix = groupUrl ? ' <a href="' + groupUrl + '" style="color:inherit;font-weight:700;text-decoration:underline;">点此切换到适配本机的版本 →</a>' : "";
+        if (kind === "ios-trollstore" && isIOS && !trollEligible) {
+          warn.innerHTML = "检测到当前设备为 <strong>iOS " + (iosMajor > 0 ? (iosMajor + "." + iosMinor) : "高版本") + "</strong>，不支持 TrollStore（点击上方按钮会误跳系统「放大器」App）；请改用 <strong>iOS Ad-Hoc OTA</strong> 或 <strong>TestFlight</strong> 安装。" + suffix;
+          warn.classList.remove("hidden");
+        } else if (kind === "android" && isIOS) {
+          warn.innerHTML = "检测到当前为 <strong>iOS 设备</strong>，Android APK 无法在此设备安装。" + suffix;
+          warn.classList.remove("hidden");
+        } else if (kind.indexOf("ios-") === 0 && isAndroid) {
+          warn.innerHTML = "检测到当前为 <strong>Android 设备</strong>，当前链接为 iOS 安装包。" + suffix;
+          warn.classList.remove("hidden");
+        }
       }
     })();
     function copyText(text, btn) {

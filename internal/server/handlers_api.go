@@ -39,6 +39,17 @@ type jsonCreateRequest struct {
 	ExternalURL string     `json:"external_url"`
 	TFStatus    string     `json:"tf_status"`
 	TTL         string     `json:"ttl"`
+	Silent      bool       `json:"silent"`
+}
+
+type createGroupRequest struct {
+	App     string   `json:"app"`
+	AppName string   `json:"app_name"`
+	Version string   `json:"version"`
+	Notes   string   `json:"notes"`
+	TTL     string   `json:"ttl"`
+	Tokens  []string `json:"tokens"`
+	Silent  bool     `json:"silent"`
 }
 
 func (s *Server) handleAPICreateRelease(w http.ResponseWriter, r *http.Request) {
@@ -125,7 +136,9 @@ func (s *Server) handleAPICreateJSON(w http.ResponseWriter, r *http.Request) {
 	}
 	s.enforcePerAppLimit(r.Context(), rel.AppSlug, rel.Kind)
 	resp := s.buildResponse(rel)
-	s.dispatchNotification(resp)
+	if !req.Silent {
+		s.dispatchNotification(resp)
+	}
 	writeJSON(w, http.StatusCreated, resp)
 }
 
@@ -259,7 +272,9 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 		}
 		s.enforcePerAppLimit(r.Context(), rel.AppSlug, rel.Kind)
 		resp := s.buildResponse(rel)
-		s.dispatchNotification(resp)
+		if fields["silent"] != "true" && fields["silent"] != "1" {
+			s.dispatchNotification(resp)
+		}
 		writeJSON(w, http.StatusCreated, resp)
 		return
 	}
@@ -443,7 +458,9 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 	committed = true
 	s.enforcePerAppLimit(r.Context(), rel.AppSlug, rel.Kind)
 	resp := s.buildResponse(rel)
-	s.dispatchNotification(resp)
+	if fields["silent"] != "true" && fields["silent"] != "1" {
+		s.dispatchNotification(resp)
+	}
 	writeJSON(w, http.StatusCreated, resp)
 }
 
@@ -552,6 +569,189 @@ func (s *Server) handleAPIGC(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleAPICreateGroup(w http.ResponseWriter, r *http.Request) {
+	if !s.isUploadToken(extractBearer(r)) {
+		writeAPIError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var req createGroupRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid json payload")
+		return
+	}
+	if len(req.Tokens) == 0 {
+		writeAPIError(w, http.StatusBadRequest, "tokens must contain at least one release token")
+		return
+	}
+	if len(req.Tokens) > 20 {
+		writeAPIError(w, http.StatusBadRequest, "a group can contain at most 20 releases")
+		return
+	}
+
+	now := s.now()
+	seen := make(map[string]struct{}, len(req.Tokens))
+	cleanTokens := make([]string, 0, len(req.Tokens))
+	var (
+		firstRel     *model.Release
+		maxExpiresAt *time.Time
+		hasNeverExp  bool
+	)
+	for _, raw := range req.Tokens {
+		tok, ok := model.NormalizeToken(raw)
+		if !ok {
+			writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("invalid release token %q", raw))
+			return
+		}
+		if _, dup := seen[tok]; dup {
+			continue
+		}
+		seen[tok] = struct{}{}
+		rel, err := s.store.Get(r.Context(), tok)
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, fmt.Sprintf("release token %q not found", tok))
+			return
+		}
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to query release")
+			return
+		}
+		if !rel.IsActive(now) {
+			writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("release token %q is expired or revoked", tok))
+			return
+		}
+		if firstRel == nil {
+			firstRel = rel
+		}
+		if rel.ExpiresAt == nil {
+			hasNeverExp = true
+		} else if !hasNeverExp && (maxExpiresAt == nil || rel.ExpiresAt.After(*maxExpiresAt)) {
+			t := *rel.ExpiresAt
+			maxExpiresAt = &t
+		}
+		cleanTokens = append(cleanTokens, tok)
+	}
+
+	appSlug, err := model.NormalizeSlug(firstNonEmpty(req.App, firstRel.AppSlug))
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var expiresAt *time.Time
+	if strings.TrimSpace(req.TTL) != "" {
+		expiresAt, err = s.resolveExpiresAt(req.TTL)
+		if err != nil {
+			writeAPIError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	} else if !hasNeverExp {
+		expiresAt = maxExpiresAt
+	}
+
+	groupToken, err := model.GenerateToken()
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to generate group token")
+		return
+	}
+	grp := &model.ReleaseGroup{
+		Token:         groupToken,
+		AppSlug:       appSlug,
+		AppName:       firstNonEmpty(req.AppName, firstRel.AppName, appSlug),
+		Version:       firstNonEmpty(req.Version, firstRel.Version),
+		Notes:         firstNonEmpty(req.Notes, firstRel.Notes),
+		ReleaseTokens: cleanTokens,
+		CreatedAt:     now,
+		ExpiresAt:     expiresAt,
+	}
+	if err := s.store.CreateGroup(r.Context(), grp); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to persist release group")
+		return
+	}
+
+	resp := s.buildGroupResponse(r.Context(), grp, true)
+	if !req.Silent {
+		s.dispatchGroupNotification(resp)
+	}
+	writeJSON(w, http.StatusCreated, resp)
+}
+
+func (s *Server) handleAPIListGroups(w http.ResponseWriter, r *http.Request) {
+	if !s.isAdminToken(extractBearer(r)) {
+		writeAPIError(w, http.StatusUnauthorized, "admin token required")
+		return
+	}
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	includeClosed := q.Get("include_closed") == "1" || q.Get("include_closed") == "true"
+	list, err := s.store.ListGroups(r.Context(), strings.TrimSpace(q.Get("app")), includeClosed, limit)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to list release groups")
+		return
+	}
+	out := make([]model.ReleaseGroupResponse, 0, len(list))
+	for _, g := range list {
+		out = append(out, s.buildGroupResponse(r.Context(), g, !includeClosed))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"groups": out})
+}
+
+func (s *Server) handleAPIGetGroup(w http.ResponseWriter, r *http.Request) {
+	if !s.isUploadToken(extractBearer(r)) {
+		writeAPIError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	token, ok := model.NormalizeToken(r.PathValue("token"))
+	if !ok {
+		writeAPIError(w, http.StatusBadRequest, "invalid group token")
+		return
+	}
+	grp, err := s.store.GetGroup(r.Context(), token)
+	if errors.Is(err, store.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "release group not found")
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to query release group")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.buildGroupResponse(r.Context(), grp, false))
+}
+
+func (s *Server) handleAPIDeleteGroup(w http.ResponseWriter, r *http.Request) {
+	if !s.isAdminToken(extractBearer(r)) {
+		writeAPIError(w, http.StatusUnauthorized, "admin token required")
+		return
+	}
+	token, ok := model.NormalizeToken(r.PathValue("token"))
+	if !ok {
+		writeAPIError(w, http.StatusBadRequest, "invalid group token")
+		return
+	}
+	grp, err := s.store.GetGroup(r.Context(), token)
+	if errors.Is(err, store.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "release group not found")
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to query release group")
+		return
+	}
+	now := s.now()
+	if err := s.store.RevokeGroup(r.Context(), token, now); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to revoke release group")
+		return
+	}
+	revokeChildren := r.URL.Query().Get("revoke_releases") == "1" || r.URL.Query().Get("revoke_releases") == "true"
+	if revokeChildren {
+		for _, tok := range grp.ReleaseTokens {
+			if err := s.store.Revoke(r.Context(), tok, now); err == nil {
+				_ = os.RemoveAll(s.artifactDir(tok))
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"token": token, "status": "revoked", "revoked_releases": revokeChildren})
+}
+
 func (s *Server) enforcePerAppLimit(ctx context.Context, appSlug string, kind model.Kind) {
 	if s.cfg.MaxReleasesPerApp <= 0 {
 		return
@@ -596,6 +796,19 @@ func (s *Server) dispatchNotification(resp model.ReleaseResponse) {
 		defer cancel()
 		if err := s.notifier.SendRelease(ctx, &resp); err != nil {
 			log.Printf("droplane notify error: %v", err)
+		}
+	}()
+}
+
+func (s *Server) dispatchGroupNotification(resp model.ReleaseGroupResponse) {
+	if s.notifier == nil || (s.notifier.WebhookURL == "" && s.notifier.BarkURL == "") {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := s.notifier.SendGroup(ctx, &resp); err != nil {
+			log.Printf("droplane group notify error: %v", err)
 		}
 	}()
 }
