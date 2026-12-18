@@ -372,10 +372,21 @@ func (s *Server) handleIcon(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	iconPath := filepath.Join(s.artifactDir(rel.Token), "icon.png")
+	raw, err := os.ReadFile(iconPath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	// Transparently normalize legacy Apple CgBI PNGs so Chromium/Android/Firefox decode them cleanly.
+	if artifact.IsCgBIPNG(raw) {
+		if normalized, normErr := artifact.NormalizePNG(raw); normErr == nil && len(normalized) > 0 {
+			raw = normalized
+		}
+	}
 	setPublicPrivacyHeaders(w)
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("Cache-Control", "public, max-age=86400")
-	http.ServeFile(w, r, iconPath)
+	_, _ = w.Write(raw)
 }
 
 func (s *Server) handleWebPathRedirect(w http.ResponseWriter, r *http.Request) {

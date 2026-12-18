@@ -38,7 +38,7 @@
         <span class="brand-env">Console</span>
       </div>
       <div class="brand-meta">
-        <span class="mono">{{.Runtime.Version}} ({{shortSHA .Runtime.Commit}})</span>
+        <span class="mono">{{.Runtime.Version}}{{if and .Runtime.Commit (ne .Runtime.Commit .Runtime.Version)}} ({{shortSHA .Runtime.Commit}}){{end}}</span>
         <span>·</span>
         <span>已运行 {{.Runtime.Uptime}}</span>
         <form method="post" action="/admin/gc" style="margin:0;">
@@ -475,7 +475,7 @@
       </div>
     </section>
 
-    <div class="footer">Droplane Console · {{.Runtime.Version}} ({{shortSHA .Runtime.Commit}})</div>
+    <div class="footer">Droplane Console · {{.Runtime.Version}}{{if and .Runtime.Commit (ne .Runtime.Commit .Runtime.Version)}} ({{shortSHA .Runtime.Commit}}){{end}}</div>
   </div>
 
   <script>

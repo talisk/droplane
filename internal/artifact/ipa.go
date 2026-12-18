@@ -4,7 +4,6 @@ import (
 	"archive/zip"
 	"bytes"
 	"fmt"
-	"image/png"
 	"io"
 	"path"
 	"strings"
@@ -211,12 +210,13 @@ func extractBestIPAIcon(candidates []*zip.File, prefixes []string) []byte {
 		if err != nil {
 			continue
 		}
-		// Only accept standard web-renderable PNGs (skip Apple CgBI crushed PNGs gracefully).
-		if _, err := png.DecodeConfig(bytes.NewReader(data)); err != nil {
+		// Convert Apple CgBI crushed PNGs to standard web-renderable PNGs when needed.
+		norm, err := NormalizePNG(data)
+		if err != nil {
 			continue
 		}
-		if len(data) > len(best) {
-			best = data
+		if len(norm) > len(best) {
+			best = norm
 		}
 	}
 	return best

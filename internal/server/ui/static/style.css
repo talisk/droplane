@@ -517,6 +517,9 @@ code {
   margin: 16px 0;
   font-size: 13px;
   color: var(--text-secondary);
+}
+
+.notes-body {
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -551,9 +554,13 @@ code {
 .meta-val {
   font-weight: 500;
   color: var(--text);
-  word-break: break-all;
+  overflow-wrap: break-word;
   margin-top: 2px;
   font-variant-numeric: tabular-nums;
+}
+
+.meta-val.mono {
+  word-break: break-all;
 }
 
 details {

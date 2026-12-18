@@ -24,7 +24,8 @@
     <div class="card">
       <div class="header">
         {{if .IconURL}}
-          <img class="app-icon" src="{{.IconURL}}" alt="icon">
+          <img class="app-icon" src="{{.IconURL}}" alt="icon" onerror="this.style.display='none';this.nextElementSibling.classList.remove('hidden');">
+          <div class="app-icon-placeholder hidden">D</div>
         {{else}}
           <div class="app-icon-placeholder">D</div>
         {{end}}
@@ -55,7 +56,7 @@
       {{if .Group.Notes}}
         <div class="notes">
           <div class="notes-title">更新说明</div>
-          <div>{{.Group.Notes}}</div>
+          <div class="notes-body">{{.Group.Notes}}</div>
         </div>
       {{end}}
 

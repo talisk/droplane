@@ -26,7 +26,8 @@
     <div class="card">
       <div class="header">
         {{if .URLs.IconURL}}
-          <img class="app-icon" src="{{.URLs.IconURL}}" alt="icon">
+          <img class="app-icon" src="{{.URLs.IconURL}}" alt="icon" onerror="this.style.display='none';this.nextElementSibling.classList.remove('hidden');">
+          <div class="app-icon-placeholder hidden">{{if .IsWeb}}W{{else if .IsAndroid}}A{{else}}i{{end}}</div>
         {{else}}
           <div class="app-icon-placeholder">{{if .IsWeb}}W{{else if .IsAndroid}}A{{else}}i{{end}}</div>
         {{end}}
@@ -58,7 +59,7 @@
       {{if .Release.Notes}}
         <div class="notes">
           <div class="notes-title">更新说明</div>
-          <div>{{.Release.Notes}}</div>
+          <div class="notes-body">{{.Release.Notes}}</div>
         </div>
       {{end}}
 
