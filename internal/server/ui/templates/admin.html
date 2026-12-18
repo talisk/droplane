@@ -125,6 +125,7 @@
                   <a href="{{.URLs.LandingURL}}" target="_blank" rel="noopener">验收页</a>
                   {{if .URLs.WebPreviewURL}}<a href="{{.URLs.WebPreviewURL}}" target="_blank" rel="noopener">预览</a>{{end}}
                   <a href="{{.URLs.QRPNGURL}}" target="_blank" rel="noopener">二维码</a>
+                  {{if .URLs.QRInstallPNGURL}}<a href="{{.URLs.QRInstallPNGURL}}" target="_blank" rel="noopener">直装码</a>{{end}}
                   {{if not .RevokedAt}}
                   <form method="post" action="/admin/revoke/{{.Token}}" style="margin:0" onsubmit="return confirm('确认撤销该发布并删除底层文件？');">
                     <button type="submit" class="btn btn-danger btn-sm">撤销</button>

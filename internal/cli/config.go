@@ -151,7 +151,7 @@ adhoc_profile = ""
 # App Store Connect API Key (for automated TestFlight upload & headless Xcode export):
 asc_key_id = ""
 asc_issuer_id = ""
-asc_key_path = "~/.appstoreconnect/private_keys/AuthKey_XXXXXXXXXX.p8"
+asc_key_path = "" # e.g. ~/.appstoreconnect/private_keys/AuthKey_XXXXXXXXXX.p8
 `
 	return os.WriteFile(path, []byte(tpl), 0o600)
 }

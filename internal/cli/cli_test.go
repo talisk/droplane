@@ -75,9 +75,10 @@ func TestCLIEndToEnd_AllModes(t *testing.T) {
 		t.Fatalf("expected QR PNG at %s", qrOut)
 	}
 
-	// 2. Publish iOS Ad-Hoc IPA (already signed fast-path)
+	// 2. Publish iOS Ad-Hoc IPA (already signed fast-path) + landing & direct-install QR PNGs
 	ipaPath := filepath.Join(t.TempDir(), "Sample.ipa")
 	writeSyntheticIPAToFile(t, ipaPath, true)
+	installQROut := filepath.Join(t.TempDir(), "adhoc-install-qr.png")
 	stdout.Reset()
 	stderr.Reset()
 	code = Run([]string{
@@ -86,6 +87,7 @@ func TestCLIEndToEnd_AllModes(t *testing.T) {
 		"--server", baseURL,
 		"--token", adminTok,
 		"--app", "cli-ios",
+		"--qr-install-out", installQROut,
 		"--json",
 	}, &stdout, &stderr)
 	if code != 0 {
@@ -97,6 +99,12 @@ func TestCLIEndToEnd_AllModes(t *testing.T) {
 	}
 	if adhocRel.Kind != model.KindIOSAdHoc || adhocRel.BundleID != "com.example.cliios" {
 		t.Fatalf("unexpected AdHoc release: %+v", adhocRel)
+	}
+	if fi, err := os.Stat(installQROut); err != nil || fi.Size() == 0 {
+		t.Fatalf("expected direct-install QR PNG at %s", installQROut)
+	}
+	if !strings.HasSuffix(adhocRel.URLs.QRInstallPNGURL, "?target=install") {
+		t.Fatalf("expected QRInstallPNGURL ending with ?target=install, got %q", adhocRel.URLs.QRInstallPNGURL)
 	}
 
 	// 3. Publish iOS TrollStore (.tipa fast-path)

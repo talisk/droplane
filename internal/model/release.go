@@ -103,14 +103,16 @@ func (r *Release) IsActive(now time.Time) bool {
 
 // ReleaseURLs holds computed public URLs for a release.
 type ReleaseURLs struct {
-	LandingURL    string `json:"landing_url"`
-	InstallURL    string `json:"install_url"`
-	DownloadURL   string `json:"download_url,omitempty"`
-	ManifestURL   string `json:"manifest_url,omitempty"`
-	WebPreviewURL string `json:"web_preview_url,omitempty"`
-	QRPNGURL      string `json:"qr_png_url"`
-	QRSVGURL      string `json:"qr_svg_url"`
-	IconURL       string `json:"icon_url,omitempty"`
+	LandingURL      string `json:"landing_url"`
+	InstallURL      string `json:"install_url"`
+	DownloadURL     string `json:"download_url,omitempty"`
+	ManifestURL     string `json:"manifest_url,omitempty"`
+	WebPreviewURL   string `json:"web_preview_url,omitempty"`
+	QRPNGURL        string `json:"qr_png_url"`
+	QRSVGURL        string `json:"qr_svg_url"`
+	QRInstallPNGURL string `json:"qr_install_png_url,omitempty"`
+	QRInstallSVGURL string `json:"qr_install_svg_url,omitempty"`
+	IconURL         string `json:"icon_url,omitempty"`
 }
 
 // ReleaseResponse is the API representation combining a Release with its computed URLs.
@@ -155,6 +157,10 @@ func BuildURLs(r *Release, baseURL, previewDomain string) ReleaseURLs {
 		u.InstallURL = "apple-magnifier://install?url=" + url.QueryEscape(u.DownloadURL)
 	case KindIOSTestFlight:
 		u.InstallURL = r.ExternalURL
+	}
+	if u.InstallURL != "" {
+		u.QRInstallPNGURL = u.QRPNGURL + "?target=install"
+		u.QRInstallSVGURL = u.QRSVGURL + "?target=install"
 	}
 	return u
 }

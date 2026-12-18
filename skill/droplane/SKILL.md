@@ -58,13 +58,13 @@ Check if the project already has a fresh build artifact or needs a build first. 
   - Build commands: `./gradlew assembleRelease` (or `assembleDebug`), `flutter build apk --release`
   - Common output paths: `app/build/outputs/apk/`, `build/app/outputs/flutter-apk/`
 - **iOS**:
-  - `adhoc`: `.xcarchive` or Ad-Hoc signed `.ipa`
-  - `trollstore`: unsigned `.xcarchive`/`.app` (macOS CLI strips profile & pseudo-signs) or pre-built `.tipa`
+  - `adhoc` (**recommended for stock iPhones with registered UDID**): `.xcarchive` or Ad-Hoc signed `.ipa` → generates `itms-services://?action=download-manifest&url=...` so iPhone Camera scans the **iOS direct-install QR** and pops up the native iTunes OTA install prompt directly without visiting the landing page.
+  - `trollstore` (**ONLY for iOS 14.0–17.0 devices with TrollStore installed & "URL Scheme Enabled" turned ON**): unsigned `.xcarchive`/`.app` (macOS CLI strips profile & pseudo-signs) or pre-built `.tipa`. Note: on stock iPhones without TrollStore (or if URL Scheme is disabled), `apple-magnifier://` opens Apple's stock Magnifier app instead of TrollStore.
   - `testflight`: requires `--tf-url https://testflight.apple.com/join/...` (or `external_url`)
 
 ### 3A. Publish with `droplane` CLI (Preferred)
 
-Always pass `--json` (for clean parsing) and optionally `--qr-out /tmp/droplane-qr-<app>.png`:
+Always pass `--json` (for clean parsing). For **iOS releases**, ALWAYS pass BOTH `--qr-out` (landing page QR) AND `--qr-install-out` (**iOS direct-install QR** encoding `itms-services://` / `apple-magnifier://` / TestFlight URL so iPhone Camera installs directly without opening the landing page):
 
 ```bash
 # Web preview
@@ -73,14 +73,17 @@ droplane publish web ./dist --app <slug> --ttl 7d --notes "<summary>" --qr-out /
 # Android APK
 droplane publish android ./path/to/app-release.apk --app <slug> --ttl 7d --notes "<summary>" --qr-out /tmp/droplane-qr.png --json
 
-# iOS Ad-Hoc OTA
-droplane publish ios ./build/App.xcarchive --mode adhoc --app <slug> --ttl 7d --notes "<summary>" --qr-out /tmp/droplane-qr.png --json
+# iOS Ad-Hoc OTA (iOS Camera direct-install QR via itms-services:// + landing QR)
+droplane publish ios ./build/App.xcarchive --mode adhoc --app <slug> --ttl 7d --notes "<summary>" \
+  --qr-out /tmp/droplane-qr-landing.png --qr-install-out /tmp/droplane-qr-ios-install.png --json
 
-# iOS TrollStore
-droplane publish ios ./build/App.xcarchive --mode trollstore --app <slug> --ttl 7d --notes "<summary>" --qr-out /tmp/droplane-qr.png --json
+# iOS TrollStore (direct TrollStore QR + landing QR)
+droplane publish ios ./build/App.xcarchive --mode trollstore --app <slug> --ttl 7d --notes "<summary>" \
+  --qr-out /tmp/droplane-qr-landing.png --qr-install-out /tmp/droplane-qr-ios-install.png --json
 
-# iOS TestFlight
-droplane publish ios ./build/App.xcarchive --mode testflight --tf-url https://testflight.apple.com/join/<code> --app <slug> --ttl 14d --notes "<summary>" --qr-out /tmp/droplane-qr.png --json
+# iOS TestFlight (direct TestFlight QR + landing QR)
+droplane publish ios ./build/App.xcarchive --mode testflight --tf-url https://testflight.apple.com/join/<code> --app <slug> --ttl 14d --notes "<summary>" \
+  --qr-out /tmp/droplane-qr-landing.png --qr-install-out /tmp/droplane-qr-ios-install.png --json
 ```
 
 ### 3B. Zero-Install `curl` Fallback (Any Public Linux/macOS/Cloud Device)
@@ -142,12 +145,18 @@ curl -fsS -X POST "${DROPLANE_SERVER}/api/v1/releases" \
 ### 4. Present Acceptance Summary
 
 Parse the JSON response and report clearly:
-1. **Acceptance Landing URL** (`urls.landing_url`) and (for Web) **Direct Preview URL** (`urls.web_preview_url`).
-2. **QR Code** (`urls.qr_png_url`, plus embed `/tmp/droplane-qr.png` if generated locally and supported by the client UI).
+1. **iOS Direct-Install QR Code (for all iOS modes — show FIRST!)**:
+   - Remote PNG URL: `urls.qr_install_png_url` (`.../q/<token>.png?target=install`)
+   - Local PNG embed: `/tmp/droplane-qr-ios-install.png` (if generated via `--qr-install-out` and supported by the UI)
+   - Encodes `urls.install_url`:
+     - `ios-adhoc`: `itms-services://?action=download-manifest&url=...` — iPhone native Camera scans it and shows **"Open in iTunes"** for immediate one-tap OTA install (skips the landing page).
+     - `ios-trollstore`: `apple-magnifier://install?url=...` — opens TrollStore directly when TrollStore is installed with **URL Scheme Enabled**.
+     - `ios-testflight`: `https://testflight.apple.com/join/...` — opens TestFlight directly.
+2. **Acceptance Landing URL & QR Code**: `urls.landing_url`, `urls.qr_png_url` (and `urls.web_preview_url` for Web, plus embed `/tmp/droplane-qr-landing.png` / `/tmp/droplane-qr.png`).
 3. **Artifact Metadata**: platform mode, version/build, bundle ID / package, file size, SHA-256 prefix, and expiration time (`expires_at`).
 4. **Platform-specific tip**:
-   - *iOS Ad-Hoc*: Open in Safari; iOS 16+ requires Developer Mode enabled once; device UDID must be in the Ad-Hoc profile (`meta.provisioned_device_count` devices included).
-   - *iOS TrollStore*: Open in Safari with TrollStore "URL Scheme Enabled", or tap secondary button to download `.tipa` and import via Share sheet.
+   - *iOS Ad-Hoc*: Scan the **iOS Direct-Install QR** with iPhone Camera (or open landing page in Safari); iOS 16+ requires Developer Mode enabled once; device UDID must be in the Ad-Hoc profile (`meta.provisioned_device_count` devices included).
+   - *iOS TrollStore*: Requires a TrollStore-supported device (iOS 14.0–17.0) with **TrollStore → Settings → URL Scheme Enabled** ON (run **Rebuild Icon Cache** if it still opens stock Magnifier); otherwise download `.tipa` via the landing page and share to TrollStore. For stock iPhones without TrollStore, publish with `--mode adhoc` or `--mode testflight` instead.
    - *iOS TestFlight*: Tap TestFlight link (note Apple processing may take a few minutes for newly uploaded builds).
 
 ### 5. Lifecycle Management (Admin Token Only)

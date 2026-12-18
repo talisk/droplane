@@ -332,6 +332,14 @@ func TestAllMobileModes_Android_AdHoc_TrollStore_TestFlight(t *testing.T) {
 	if qRec.Code != http.StatusOK || qRec.Header().Get("Content-Type") != "image/png" {
 		t.Fatalf("QR PNG failed: %d", qRec.Code)
 	}
+	if !strings.HasSuffix(adhoc.URLs.QRInstallPNGURL, "/q/"+adhoc.Token+".png?target=install") {
+		t.Fatalf("unexpected QRInstallPNGURL: %q", adhoc.URLs.QRInstallPNGURL)
+	}
+	qiRec := httptest.NewRecorder()
+	srv.ServeHTTP(qiRec, httptest.NewRequest(http.MethodGet, "/q/"+adhoc.Token+".png?target=install", nil))
+	if qiRec.Code != http.StatusOK || qiRec.Header().Get("Content-Type") != "image/png" || bytes.Equal(qiRec.Body.Bytes(), qRec.Body.Bytes()) {
+		t.Fatalf("install QR PNG failed or identical to landing QR: code=%d", qiRec.Code)
+	}
 
 	// 2. iOS TrollStore
 	trollRec := multipartUpload(t, srv, "admin-secret-token-0123456789", map[string]string{

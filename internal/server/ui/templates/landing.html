@@ -93,19 +93,44 @@
 
       {{if .IsTroll}}
         <details>
-          <summary>TrollStore 安装说明</summary>
+          <summary>TrollStore 安装说明（如误跳系统「放大器」必读）</summary>
           <ol>
-            <li>需在已安装 TrollStore 的设备上，于 <strong>TrollStore → Settings</strong> 中开启 <strong>URL Scheme Enabled</strong>。</li>
-            <li>请使用 <strong>Safari</strong> 点击上方「在 TrollStore 中一键安装」按钮；如未唤起，可点击备用按钮下载后在「文件 / 共享」中选择 TrollStore 导入。</li>
+            <li>仅适用于已安装 <strong>TrollStore</strong> 的设备（iOS 14.0–17.0）；未安装 TrollStore 的 iPhone 点击 <code>apple-magnifier://</code> 会直接打开系统自带的「放大器」App，普通 iPhone 请改用 <strong>iOS Ad-Hoc OTA</strong> 或 <strong>TestFlight</strong> 模式发布。</li>
+            <li>已在巨魔设备上时，打开 <strong>TrollStore → Settings</strong> 开启 <strong>URL Scheme Enabled</strong>；若开启后仍跳系统放大器，请在 TrollStore / Persistence Helper 中执行一次 <strong>Rebuild Icon Cache</strong>。</li>
+            <li>也可直接点击上方备用按钮下载 <code>.tipa</code>，在「文件 / 共享」中选择 TrollStore 导入安装。</li>
           </ol>
         </details>
       {{end}}
 
       <div class="qr-box">
-        <div class="qr-frame">{{.QRSVG}}</div>
-        <div class="qr-caption">
-          {{if .IsWeb}}手机扫码在移动端验收预览{{else}}使用手机相机扫码直达本验收页{{end}}
-        </div>
+        {{if .IsAdHoc}}
+          <div style="display:flex;gap:20px;flex-wrap:wrap;justify-content:center;">
+            <div style="display:flex;flex-direction:column;align-items:center;">
+              <div class="qr-frame">{{.QRInstallSVG}}</div>
+              <div class="qr-caption"><strong>iOS 相机直装码</strong>（扫码唤起 iTunes 直接安装）</div>
+            </div>
+            <div style="display:flex;flex-direction:column;align-items:center;">
+              <div class="qr-frame">{{.QRSVG}}</div>
+              <div class="qr-caption">验收落地页二维码（查看版本与说明）</div>
+            </div>
+          </div>
+        {{else if .IsTroll}}
+          <div style="display:flex;gap:20px;flex-wrap:wrap;justify-content:center;">
+            <div style="display:flex;flex-direction:column;align-items:center;">
+              <div class="qr-frame">{{.QRInstallSVG}}</div>
+              <div class="qr-caption"><strong>TrollStore 直拉码</strong>（需开启 URL Scheme）</div>
+            </div>
+            <div style="display:flex;flex-direction:column;align-items:center;">
+              <div class="qr-frame">{{.QRSVG}}</div>
+              <div class="qr-caption">验收落地页二维码（下载 .tipa 备用）</div>
+            </div>
+          </div>
+        {{else}}
+          <div class="qr-frame">{{.QRSVG}}</div>
+          <div class="qr-caption">
+            {{if .IsWeb}}手机扫码在移动端验收预览{{else if .IsTF}}使用 iPhone 相机扫码查看或跳转 TestFlight{{else}}使用手机相机扫码直达本验收页{{end}}
+          </div>
+        {{end}}
       </div>
 
       <div class="meta-grid">

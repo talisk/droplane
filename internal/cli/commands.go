@@ -187,6 +187,7 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 		skipUploadASC   = false
 		dryRun          = false
 		qrOutPath       = ""
+		qrInstallPath   = ""
 		noQR            = false
 		jsonOut         = false
 	)
@@ -219,7 +220,8 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&resignRemote, "resign-remote", resignRemote, "Request server-side zsign re-signing for iOS Ad-Hoc")
 	fs.BoolVar(&skipUploadASC, "skip-asc-upload", skipUploadASC, "Register TestFlight card without running xcrun altool")
 	fs.BoolVar(&dryRun, "dry-run", dryRun, "Validate and prepare artifact locally without uploading")
-	fs.StringVar(&qrOutPath, "qr-out", qrOutPath, "Save acceptance QR code PNG to this file path")
+	fs.StringVar(&qrOutPath, "qr-out", qrOutPath, "Save acceptance landing QR code PNG to this file path")
+	fs.StringVar(&qrInstallPath, "qr-install-out", qrInstallPath, "Save direct-install QR code PNG (e.g. iOS itms-services:// iTunes OTA link) to this file path")
 	fs.BoolVar(&noQR, "no-qr", noQR, "Disable terminal ASCII QR output")
 	fs.BoolVar(&jsonOut, "json", jsonOut, "Print structured JSON result")
 
@@ -460,6 +462,14 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "warning: failed to write %s: %v\n", qrOutPath, err)
 		}
 	}
+	if qrInstallPath != "" && res.URLs.InstallURL != "" {
+		pngBytes, err := artifact.GenerateQRPNG(res.URLs.InstallURL, 360)
+		if err != nil {
+			fmt.Fprintf(stderr, "warning: failed to generate install QR png: %v\n", err)
+		} else if err := os.WriteFile(qrInstallPath, pngBytes, 0o644); err != nil {
+			fmt.Fprintf(stderr, "warning: failed to write %s: %v\n", qrInstallPath, err)
+		}
+	}
 
 	if jsonOut {
 		enc := json.NewEncoder(stdout)
@@ -480,6 +490,12 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 	if res.URLs.ManifestURL != "" {
 		fmt.Fprintf(stdout, "  OTA plist:   %s\n", res.URLs.ManifestURL)
 	}
+	if res.URLs.InstallURL != "" && res.URLs.InstallURL != res.URLs.LandingURL {
+		fmt.Fprintf(stdout, "  Install URL: %s\n", res.URLs.InstallURL)
+	}
+	if res.URLs.QRInstallPNGURL != "" {
+		fmt.Fprintf(stdout, "  Install QR:  %s\n", res.URLs.QRInstallPNGURL)
+	}
 	if res.ExternalURL != "" {
 		fmt.Fprintf(stdout, "  TestFlight:  %s\n", res.ExternalURL)
 	}
@@ -493,6 +509,9 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 	}
 	if qrOutPath != "" {
 		fmt.Fprintf(stdout, "  QR PNG:      %s\n", qrOutPath)
+	}
+	if qrInstallPath != "" {
+		fmt.Fprintf(stdout, "  Install PNG: %s\n", qrInstallPath)
 	}
 	if !noQR {
 		if qrText, err := artifact.GenerateQRTerminal(res.URLs.LandingURL); err == nil {

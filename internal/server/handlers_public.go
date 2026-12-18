@@ -59,17 +59,22 @@ func (s *Server) handleLanding(w http.ResponseWriter, r *http.Request) {
 	setPublicPrivacyHeaders(w)
 	urls := model.BuildURLs(rel, s.cfg.BaseURL, s.cfg.PreviewDomain)
 	qrSVG, _ := artifact.GenerateQRSVG(urls.LandingURL)
+	var qrInstallSVG string
+	if urls.InstallURL != "" && urls.InstallURL != urls.LandingURL {
+		qrInstallSVG, _ = artifact.GenerateQRSVG(urls.InstallURL)
+	}
 
 	data := map[string]any{
-		"Release":    rel,
-		"URLs":       urls,
-		"InstallHref": template.URL(urls.InstallURL),
-		"QRSVG":      template.HTML(qrSVG),
-		"IsWeb":      rel.Kind == model.KindWeb,
-		"IsAndroid":  rel.Kind == model.KindAndroid,
-		"IsAdHoc":    rel.Kind == model.KindIOSAdHoc,
-		"IsTroll":    rel.Kind == model.KindIOSTrollStore,
-		"IsTF":       rel.Kind == model.KindIOSTestFlight,
+		"Release":      rel,
+		"URLs":         urls,
+		"InstallHref":  template.URL(urls.InstallURL),
+		"QRSVG":        template.HTML(qrSVG),
+		"QRInstallSVG": template.HTML(qrInstallSVG),
+		"IsWeb":        rel.Kind == model.KindWeb,
+		"IsAndroid":    rel.Kind == model.KindAndroid,
+		"IsAdHoc":      rel.Kind == model.KindIOSAdHoc,
+		"IsTroll":      rel.Kind == model.KindIOSTrollStore,
+		"IsTF":         rel.Kind == model.KindIOSTestFlight,
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
