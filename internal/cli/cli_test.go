@@ -216,6 +216,30 @@ func TestCLIEndToEnd_AllModes(t *testing.T) {
 	}
 }
 
+func TestCLIHelpNeverLeaksTokens(t *testing.T) {
+	const secret = "super-secret-token-never-echo-99999"
+	t.Setenv("DROPLANE_TOKEN", secret)
+	t.Setenv("DROPLANE_ADMIN_TOKEN", secret)
+
+	cases := [][]string{
+		{"serve", "-h"},
+		{"publish", "web", "-h"},
+		{"publish", "bundle", "-h"},
+		{"list", "-h"},
+		{"revoke", "-h"},
+		{"stats", "-h"},
+		{"group", "create", "-h"},
+		{"group", "revoke", "-h"},
+	}
+	for _, args := range cases {
+		var stdout, stderr bytes.Buffer
+		_ = Run(args, &stdout, &stderr)
+		if strings.Contains(stdout.String(), secret) || strings.Contains(stderr.String(), secret) {
+			t.Fatalf("command %v leaked secret token in usage output", args)
+		}
+	}
+}
+
 func writeSyntheticIPAToFile(t *testing.T, outPath string, withAdHoc bool) {
 	t.Helper()
 	infoBytes, _ := plist.Marshal(map[string]any{

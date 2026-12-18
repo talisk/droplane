@@ -93,13 +93,17 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	cfg.Commit = Commit
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	var adminTokenFlag string
 	fs.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "HTTP listen address")
 	fs.StringVar(&cfg.BaseURL, "base-url", cfg.BaseURL, "Public base URL (e.g. https://drop.example.com)")
 	fs.StringVar(&cfg.PreviewDomain, "preview-domain", cfg.PreviewDomain, "Wildcard preview domain for Web releases (e.g. p.example.com)")
 	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Data directory for SQLite and artifacts")
-	fs.StringVar(&cfg.AdminToken, "admin-token", cfg.AdminToken, "Admin API/UI token (or DROPLANE_ADMIN_TOKEN)")
+	fs.StringVar(&adminTokenFlag, "admin-token", "", "Admin API/UI token (overrides DROPLANE_ADMIN_TOKEN)")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if adminTokenFlag != "" {
+		cfg.AdminToken = strings.TrimSpace(adminTokenFlag)
 	}
 
 	srv, err := server.New(cfg)
@@ -194,6 +198,7 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 		resignRemote    = false
 		skipUploadASC   = false
 		dryRun          = false
+		silent          = false
 		qrOutPath       = ""
 		qrInstallPath   = ""
 		noQR            = false
@@ -203,8 +208,9 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 		spaFallback = *pcfg.Web.SPAFallback
 	}
 
+	var tokenFlag string
 	fs.StringVar(&serverURL, "server", serverURL, "Droplane server base URL")
-	fs.StringVar(&token, "token", token, "Droplane upload/admin Bearer token")
+	fs.StringVar(&tokenFlag, "token", "", "Droplane upload/admin Bearer token (overrides config/env)")
 	fs.StringVar(&appSlug, "app", appSlug, "App slug")
 	fs.StringVar(&appName, "name", appName, "Display name override")
 	fs.StringVar(&version, "version", version, "Version string override")
@@ -228,6 +234,7 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&resignRemote, "resign-remote", resignRemote, "Request server-side zsign re-signing for iOS Ad-Hoc")
 	fs.BoolVar(&skipUploadASC, "skip-asc-upload", skipUploadASC, "Register TestFlight card without running xcrun altool")
 	fs.BoolVar(&dryRun, "dry-run", dryRun, "Validate and prepare artifact locally without uploading")
+	fs.BoolVar(&silent, "silent", silent, "Suppress webhook/Bark push notification for this release")
 	fs.StringVar(&qrOutPath, "qr-out", qrOutPath, "Save acceptance landing QR code PNG to this file path")
 	fs.StringVar(&qrInstallPath, "qr-install-out", qrInstallPath, "Save direct-install QR code PNG (e.g. iOS itms-services:// iTunes OTA link) to this file path")
 	fs.BoolVar(&noQR, "no-qr", noQR, "Disable terminal ASCII QR output")
@@ -235,6 +242,9 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 
 	if err := fs.Parse(rest); err != nil {
 		return 2
+	}
+	if tokenFlag != "" {
+		token = strings.TrimSpace(tokenFlag)
 	}
 	if positionalPath == "" && fs.NArg() > 0 {
 		positionalPath = fs.Arg(0)
@@ -258,6 +268,7 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 		Notes:       notes,
 		CommitSHA:   gitMeta.CommitSHA,
 		Branch:      gitMeta.Branch,
+		Silent:      silent,
 		TTL:         ttl,
 	}
 
@@ -546,8 +557,9 @@ func runList(args []string, stdout, stderr io.Writer) int {
 		limit         = 50
 		jsonOut       = false
 	)
+	var tokenFlag string
 	fs.StringVar(&serverURL, "server", serverURL, "Droplane server URL")
-	fs.StringVar(&token, "token", token, "Admin token")
+	fs.StringVar(&tokenFlag, "token", "", "Admin token (overrides config/env)")
 	fs.StringVar(&app, "app", "", "Filter by app slug")
 	fs.StringVar(&kind, "kind", "", "Filter by kind")
 	fs.BoolVar(&includeClosed, "all", false, "Include expired/revoked releases")
@@ -555,6 +567,9 @@ func runList(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&jsonOut, "json", false, "JSON output")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if tokenFlag != "" {
+		token = strings.TrimSpace(tokenFlag)
 	}
 
 	client := NewClient(strings.TrimRight(serverURL, "/"), token)
@@ -594,10 +609,14 @@ func runRevoke(args []string, stdout, stderr io.Writer) int {
 		serverURL = gcfg.Server
 		token     = gcfg.Token
 	)
+	var tokenFlag string
 	fs.StringVar(&serverURL, "server", serverURL, "Droplane server URL")
-	fs.StringVar(&token, "token", token, "Admin token")
+	fs.StringVar(&tokenFlag, "token", "", "Admin token (overrides config/env)")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if tokenFlag != "" {
+		token = strings.TrimSpace(tokenFlag)
 	}
 	if fs.NArg() != 1 {
 		fmt.Fprintln(stderr, "usage: droplane revoke [--server ...] [--token ...] <release-token>")
@@ -625,10 +644,14 @@ func runStats(args []string, stdout, stderr io.Writer) int {
 		serverURL = gcfg.Server
 		token     = gcfg.Token
 	)
+	var tokenFlag string
 	fs.StringVar(&serverURL, "server", serverURL, "Droplane server URL")
-	fs.StringVar(&token, "token", token, "Admin token")
+	fs.StringVar(&tokenFlag, "token", "", "Admin token (overrides config/env)")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if tokenFlag != "" {
+		token = strings.TrimSpace(tokenFlag)
 	}
 	client := NewClient(strings.TrimRight(serverURL, "/"), token)
 	st, err := client.Stats(context.Background())
@@ -814,8 +837,9 @@ func runPublishBundle(args []string, stdout, stderr io.Writer) int {
 		spaFallback = *pcfg.Web.SPAFallback
 	}
 
+	var tokenFlag string
 	fs.StringVar(&serverURL, "server", serverURL, "Droplane server base URL")
-	fs.StringVar(&token, "token", token, "Droplane upload/admin Bearer token")
+	fs.StringVar(&tokenFlag, "token", "", "Droplane upload/admin Bearer token (overrides config/env)")
 	fs.StringVar(&appSlug, "app", appSlug, "App slug")
 	fs.StringVar(&appName, "name", appName, "Display name override")
 	fs.StringVar(&version, "version", version, "Version string")
@@ -846,6 +870,9 @@ func runPublishBundle(args []string, stdout, stderr io.Writer) int {
 
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if tokenFlag != "" {
+		token = strings.TrimSpace(tokenFlag)
 	}
 	if serverURL == "" || token == "" {
 		fmt.Fprintln(stderr, "error: --server and --token (or ~/.config/droplane/config.toml) are required")
@@ -1105,8 +1132,9 @@ func runGroup(args []string, stdout, stderr io.Writer) int {
 			qrOutPath = ""
 			jsonOut   = false
 		)
+		var tokenFlag string
 		fs.StringVar(&serverURL, "server", serverURL, "Droplane server URL")
-		fs.StringVar(&token, "token", token, "Upload or admin token")
+		fs.StringVar(&tokenFlag, "token", "", "Upload or admin token (overrides config/env)")
 		fs.StringVar(&appSlug, "app", "", "App slug")
 		fs.StringVar(&appName, "name", "", "Display name")
 		fs.StringVar(&version, "version", "", "Version string")
@@ -1117,6 +1145,9 @@ func runGroup(args []string, stdout, stderr io.Writer) int {
 		fs.BoolVar(&jsonOut, "json", false, "JSON output")
 		if err := fs.Parse(args[1:]); err != nil {
 			return 2
+		}
+		if tokenFlag != "" {
+			token = strings.TrimSpace(tokenFlag)
 		}
 		var tokens []string
 		for _, part := range strings.Split(tokensCSV, ",") {
@@ -1164,11 +1195,15 @@ func runGroup(args []string, stdout, stderr io.Writer) int {
 			token          = gcfg.Token
 			revokeReleases = false
 		)
+		var tokenFlag string
 		fs.StringVar(&serverURL, "server", serverURL, "Droplane server URL")
-		fs.StringVar(&token, "token", token, "Admin token")
+		fs.StringVar(&tokenFlag, "token", "", "Admin token (overrides config/env)")
 		fs.BoolVar(&revokeReleases, "revoke-releases", false, "Also revoke and delete all child releases in this group")
 		if err := fs.Parse(args[1:]); err != nil {
 			return 2
+		}
+		if tokenFlag != "" {
+			token = strings.TrimSpace(tokenFlag)
 		}
 		if fs.NArg() != 1 {
 			fmt.Fprintln(stderr, "usage: droplane group revoke [--revoke-releases] <group-token>")
