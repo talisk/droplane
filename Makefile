@@ -32,6 +32,8 @@ install-skill:
 	install -m 0644 skill/droplane/SKILL.md "$(HOME)/.agents/skills/droplane/SKILL.md"
 	@if [ -d "$(HOME)/.claude/skills" ]; then ln -sfn "$(HOME)/.agents/skills/droplane" "$(HOME)/.claude/skills/droplane"; fi
 	@if [ -d "$(HOME)/.codex/skills" ]; then ln -sfn "$(HOME)/.agents/skills/droplane" "$(HOME)/.codex/skills/droplane"; fi
+	@if [ -d "$(HOME)/.cursor/skills" ]; then ln -sfn "$(HOME)/.agents/skills/droplane" "$(HOME)/.cursor/skills/droplane"; fi
+	@if [ -d "$(HOME)/.gemini/config/skills" ]; then ln -sfn "$(HOME)/.agents/skills/droplane" "$(HOME)/.gemini/config/skills/droplane"; fi
 	@echo "Installed global Droplane skill to $(HOME)/.agents/skills/droplane/SKILL.md"
 
 clean:
