@@ -476,8 +476,10 @@ func (s *Server) handleAPIListReleases(w http.ResponseWriter, r *http.Request) {
 	list, err := s.store.List(r.Context(), store.ListFilter{
 		AppSlug:       strings.TrimSpace(q.Get("app")),
 		Kind:          model.Kind(strings.TrimSpace(q.Get("kind"))),
+		Query:         strings.TrimSpace(q.Get("q")),
 		IncludeClosed: includeClosed,
 		Limit:         limit,
+		Now:           s.now(),
 	})
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to list releases")
@@ -539,17 +541,24 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusUnauthorized, "admin token required")
 		return
 	}
-	st, err := s.store.Stats(r.Context(), s.now())
+	now := s.now()
+	st, err := s.store.Stats(r.Context(), now)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to compute stats")
 		return
 	}
+	apps, _ := s.store.ListAppSummaries(r.Context(), now)
+	storage := s.InspectStorage(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"stats":             st,
+		"apps":              apps,
+		"storage":           storage,
 		"max_storage_bytes": s.cfg.MaxStorageBytes,
 		"max_upload_bytes":  s.cfg.MaxUploadBytes,
 		"preview_domain":    s.cfg.PreviewDomain,
 		"zsign_enabled":     s.cfg.ZSign.Enabled(),
+		"version":           s.cfg.Version,
+		"commit":            s.cfg.Commit,
 	})
 }
 
@@ -566,6 +575,56 @@ func (s *Server) handleAPIGC(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"purged":          purged,
 		"reclaimed_bytes": reclaimed,
+	})
+}
+
+type pruneRequest struct {
+	App  string `json:"app"`
+	Keep int    `json:"keep"`
+}
+
+func (s *Server) handleAPIPrune(w http.ResponseWriter, r *http.Request) {
+	if !s.isAdminToken(extractBearer(r)) {
+		writeAPIError(w, http.StatusUnauthorized, "admin token required")
+		return
+	}
+	var req pruneRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid json payload")
+		return
+	}
+	if req.Keep < 1 || req.Keep > 100 {
+		writeAPIError(w, http.StatusBadRequest, "keep must be between 1 and 100")
+		return
+	}
+	revoked, reclaimed, err := s.PruneOldReleases(r.Context(), strings.TrimSpace(req.App), req.Keep)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "prune failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"app":             strings.TrimSpace(req.App),
+		"keep":            req.Keep,
+		"revoked":         revoked,
+		"reclaimed_bytes": reclaimed,
+	})
+}
+
+func (s *Server) handleAPIPurgeClosed(w http.ResponseWriter, r *http.Request) {
+	if !s.isAdminToken(extractBearer(r)) {
+		writeAPIError(w, http.StatusUnauthorized, "admin token required")
+		return
+	}
+	filesPurged, reclaimed, delRel, delGrp, err := s.PurgeClosedRecords(r.Context())
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "purge closed failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"files_purged":     filesPurged,
+		"reclaimed_bytes":  reclaimed,
+		"deleted_releases": delRel,
+		"deleted_groups":   delGrp,
 	})
 }
 
@@ -683,7 +742,7 @@ func (s *Server) handleAPIListGroups(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	includeClosed := q.Get("include_closed") == "1" || q.Get("include_closed") == "true"
-	list, err := s.store.ListGroups(r.Context(), strings.TrimSpace(q.Get("app")), includeClosed, limit)
+	list, err := s.store.ListGroupsAt(r.Context(), strings.TrimSpace(q.Get("app")), strings.TrimSpace(q.Get("q")), includeClosed, limit, s.now())
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to list release groups")
 		return
@@ -727,29 +786,23 @@ func (s *Server) handleAPIDeleteGroup(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "invalid group token")
 		return
 	}
-	grp, err := s.store.GetGroup(r.Context(), token)
+	revokeChildren := r.URL.Query().Get("revoke_releases") == "1" || r.URL.Query().Get("revoke_releases") == "true"
+	revokedChildren, reclaimed, err := s.RevokeGroupCascade(r.Context(), token, revokeChildren)
 	if errors.Is(err, store.ErrNotFound) {
 		writeAPIError(w, http.StatusNotFound, "release group not found")
 		return
 	}
 	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "failed to query release group")
-		return
-	}
-	now := s.now()
-	if err := s.store.RevokeGroup(r.Context(), token, now); err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to revoke release group")
 		return
 	}
-	revokeChildren := r.URL.Query().Get("revoke_releases") == "1" || r.URL.Query().Get("revoke_releases") == "true"
-	if revokeChildren {
-		for _, tok := range grp.ReleaseTokens {
-			if err := s.store.Revoke(r.Context(), tok, now); err == nil {
-				_ = os.RemoveAll(s.artifactDir(tok))
-			}
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"token": token, "status": "revoked", "revoked_releases": revokeChildren})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token":            token,
+		"status":           "revoked",
+		"revoked_releases": revokeChildren,
+		"revoked_count":    revokedChildren,
+		"reclaimed_bytes":  reclaimed,
+	})
 }
 
 func (s *Server) enforcePerAppLimit(ctx context.Context, appSlug string, kind model.Kind) {

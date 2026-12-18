@@ -587,5 +587,223 @@ func TestMultiPlatformReleaseGroupAndOSRouting(t *testing.T) {
 	}
 }
 
+func TestAdminConsoleInventoryAndCleanupFlows(t *testing.T) {
+	srv, _ := newTestServer(t, func(c *Config) {
+		c.Version = "0.2.0-test"
+		c.Commit = "abcdef123456"
+	})
+
+	uploadWeb := func(app, version, notes string) model.ReleaseResponse {
+		t.Helper()
+		z := makeZipBytes(t, map[string][]byte{"index.html": []byte("<h1>" + app + " " + version + "</h1>")})
+		rec := multipartUpload(t, srv, "admin-secret-token-0123456789", map[string]string{
+			"app": app, "kind": "web", "version": version, "notes": notes, "silent": "true",
+		}, "dist.zip", z)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("upload %s/%s failed: %d %s", app, version, rec.Code, rec.Body.String())
+		}
+		var out model.ReleaseResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	a1 := uploadWeb("alpha", "1.0.0", "first build")
+	a2 := uploadWeb("alpha", "1.1.0", "v2-special-keyword")
+	a3 := uploadWeb("alpha", "1.2.0", "latest web")
+
+	apkBytes := makeZipBytes(t, map[string][]byte{
+		"AndroidManifest.xml": []byte("manifest"),
+		"META-INF/CERT.RSA":   []byte("sig"),
+	})
+	apkRec := multipartUpload(t, srv, "admin-secret-token-0123456789", map[string]string{
+		"app": "alpha", "kind": "android", "version": "1.2.0", "silent": "true",
+	}, "alpha.apk", apkBytes)
+	if apkRec.Code != http.StatusCreated {
+		t.Fatalf("apk upload failed: %d %s", apkRec.Code, apkRec.Body.String())
+	}
+	var aAnd model.ReleaseResponse
+	_ = json.Unmarshal(apkRec.Body.Bytes(), &aAnd)
+
+	b1 := uploadWeb("beta", "0.1.0", "beta one")
+	b2 := uploadWeb("beta", "0.2.0", "beta two")
+
+	// Create a release group for alpha's latest web + android
+	grpPayload, _ := json.Marshal(map[string]any{
+		"app": "alpha", "app_name": "Alpha Suite", "version": "1.2.0",
+		"tokens": []string{a3.Token, aAnd.Token}, "silent": true,
+	})
+	gReq := httptest.NewRequest(http.MethodPost, "/api/v1/groups", bytes.NewReader(grpPayload))
+	gReq.Header.Set("Content-Type", "application/json")
+	gReq.Header.Set("Authorization", "Bearer admin-secret-token-0123456789")
+	gRec := httptest.NewRecorder()
+	srv.ServeHTTP(gRec, gReq)
+	if gRec.Code != http.StatusCreated {
+		t.Fatalf("group create failed: %d %s", gRec.Code, gRec.Body.String())
+	}
+	var grp model.ReleaseGroupResponse
+	_ = json.Unmarshal(gRec.Body.Bytes(), &grp)
+
+	// Plant an orphan artifact directory to verify storage inspection & GC.
+	orphanDir := filepath.Join(srv.cfg.DataDir, "artifacts", "orphan00000000000000000000")
+	if err := os.MkdirAll(orphanDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(orphanDir, "stale.bin"), bytes.Repeat([]byte("Z"), 2048), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unauthenticated admin POST mutations must return 401.
+	for _, path := range []string{"/admin/revoke-batch", "/admin/prune", "/admin/purge-closed"} {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 on unauthenticated POST %s, got %d", path, rec.Code)
+		}
+	}
+
+	// Upload-only token cannot call admin prune/purge APIs.
+	for _, path := range []string{"/api/v1/prune", "/api/v1/purge-closed"} {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"keep":1}`))
+		req.Header.Set("Authorization", "Bearer upload-only-token-0123456789")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for upload-only token on %s, got %d", path, rec.Code)
+		}
+	}
+
+	// Admin login
+	loginForm := url.Values{"token": {"admin-secret-token-0123456789"}}
+	loginReq := httptest.NewRequest(http.MethodPost, "/admin/login", strings.NewReader(loginForm.Encode()))
+	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	loginRec := httptest.NewRecorder()
+	srv.ServeHTTP(loginRec, loginReq)
+	adminCookie := loginRec.Result().Cookies()[0]
+
+	// Dashboard shows app overview, version, storage metrics, groups, and batch controls.
+	dashReq := httptest.NewRequest(http.MethodGet, "/admin", nil)
+	dashReq.AddCookie(adminCookie)
+	dashRec := httptest.NewRecorder()
+	srv.ServeHTTP(dashRec, dashReq)
+	body := dashRec.Body.String()
+	for _, want := range []string{"已部署应用概览", "旧产物清理与存储维护", "0.2.0-test", "alpha", "beta", "Alpha Suite", "批量撤销并删除"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("admin dashboard missing %q", want)
+		}
+	}
+
+	// Keyword search filters releases cleanly
+	searchReq := httptest.NewRequest(http.MethodGet, "/admin?q=v2-special-keyword", nil)
+	searchReq.AddCookie(adminCookie)
+	searchRec := httptest.NewRecorder()
+	srv.ServeHTTP(searchRec, searchReq)
+	if !strings.Contains(searchRec.Body.String(), a2.Token[:10]) || strings.Contains(searchRec.Body.String(), b1.Token[:10]) {
+		t.Fatalf("keyword search failed to narrow releases")
+	}
+
+	// Per-app Prune (alpha, keep=1) -> revokes a1 & a2, keeps a3 (web) and aAnd (android), keeps beta untouched.
+	pruneForm := url.Values{"app": {"alpha"}, "keep": {"1"}}
+	pruneReq := httptest.NewRequest(http.MethodPost, "/admin/prune", strings.NewReader(pruneForm.Encode()))
+	pruneReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	pruneReq.AddCookie(adminCookie)
+	pruneRec := httptest.NewRecorder()
+	srv.ServeHTTP(pruneRec, pruneReq)
+	if pruneRec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 on /admin/prune, got %d", pruneRec.Code)
+	}
+	if _, err := os.Stat(srv.artifactDir(a1.Token)); !os.IsNotExist(err) {
+		t.Fatal("expected pruned release a1 files deleted")
+	}
+	if _, err := os.Stat(srv.artifactDir(a2.Token)); !os.IsNotExist(err) {
+		t.Fatal("expected pruned release a2 files deleted")
+	}
+	if _, err := os.Stat(srv.artifactDir(a3.Token)); err != nil {
+		t.Fatalf("expected newest alpha web a3 preserved, err=%v", err)
+	}
+	if _, err := os.Stat(srv.artifactDir(aAnd.Token)); err != nil {
+		t.Fatalf("expected newest alpha android preserved, err=%v", err)
+	}
+
+	// Batch revoke beta releases
+	batchForm := url.Values{"tokens": {b1.Token, b2.Token}}
+	batchReq := httptest.NewRequest(http.MethodPost, "/admin/revoke-batch", strings.NewReader(batchForm.Encode()))
+	batchReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	batchReq.AddCookie(adminCookie)
+	batchRec := httptest.NewRecorder()
+	srv.ServeHTTP(batchRec, batchReq)
+	if batchRec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 on /admin/revoke-batch, got %d", batchRec.Code)
+	}
+	if _, err := os.Stat(srv.artifactDir(b1.Token)); !os.IsNotExist(err) {
+		t.Fatal("expected batch revoked b1 deleted")
+	}
+	if _, err := os.Stat(srv.artifactDir(b2.Token)); !os.IsNotExist(err) {
+		t.Fatal("expected batch revoked b2 deleted")
+	}
+
+	// Admin group cascade revoke (revoke_releases=1) removes group and its active children a3 & aAnd.
+	grpRevForm := url.Values{"revoke_releases": {"1"}}
+	grpRevReq := httptest.NewRequest(http.MethodPost, "/admin/groups/revoke/"+grp.Token, strings.NewReader(grpRevForm.Encode()))
+	grpRevReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	grpRevReq.AddCookie(adminCookie)
+	grpRevRec := httptest.NewRecorder()
+	srv.ServeHTTP(grpRevRec, grpRevReq)
+	if grpRevRec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 on group cascade revoke, got %d", grpRevRec.Code)
+	}
+	if _, err := os.Stat(srv.artifactDir(a3.Token)); !os.IsNotExist(err) {
+		t.Fatal("expected child a3 deleted on group cascade revoke")
+	}
+
+	// Verify enhanced GET /api/v1/stats reports orphan dir before purge
+	statsReq := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
+	statsReq.Header.Set("Authorization", "Bearer admin-secret-token-0123456789")
+	statsRec := httptest.NewRecorder()
+	srv.ServeHTTP(statsRec, statsReq)
+	if statsRec.Code != http.StatusOK || !strings.Contains(statsRec.Body.String(), `"reclaimable_dirs":1`) {
+		t.Fatalf("expected stats to report 1 reclaimable orphan dir, got %d %s", statsRec.Code, statsRec.Body.String())
+	}
+
+	// Admin purge-closed removes orphan directory and all closed DB rows (releases + groups).
+	purgeReq := httptest.NewRequest(http.MethodPost, "/admin/purge-closed", nil)
+	purgeReq.AddCookie(adminCookie)
+	purgeRec := httptest.NewRecorder()
+	srv.ServeHTTP(purgeRec, purgeReq)
+	if purgeRec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 on /admin/purge-closed, got %d", purgeRec.Code)
+	}
+	if _, err := os.Stat(orphanDir); !os.IsNotExist(err) {
+		t.Fatal("expected orphan directory deleted by purge-closed")
+	}
+	finalStats, err := srv.store.Stats(t.Context(), srv.now())
+	if err != nil || finalStats.TotalReleases != 0 || finalStats.ClosedGroups != 0 || finalStats.ActiveGroups != 0 {
+		t.Fatalf("expected empty DB after purge-closed, got %+v (err=%v)", finalStats, err)
+	}
+
+	// Also verify Admin REST API prune & purge-closed endpoints directly.
+	c1 := uploadWeb("gamma", "1.0", "old")
+	_ = uploadWeb("gamma", "2.0", "new")
+	apiPrune := httptest.NewRequest(http.MethodPost, "/api/v1/prune", strings.NewReader(`{"app":"gamma","keep":1}`))
+	apiPrune.Header.Set("Authorization", "Bearer admin-secret-token-0123456789")
+	apiPruneRec := httptest.NewRecorder()
+	srv.ServeHTTP(apiPruneRec, apiPrune)
+	if apiPruneRec.Code != http.StatusOK || !strings.Contains(apiPruneRec.Body.String(), `"revoked":1`) {
+		t.Fatalf("unexpected /api/v1/prune response: %d %s", apiPruneRec.Code, apiPruneRec.Body.String())
+	}
+	if _, err := os.Stat(srv.artifactDir(c1.Token)); !os.IsNotExist(err) {
+		t.Fatal("expected /api/v1/prune to delete c1 dir")
+	}
+
+	apiPurge := httptest.NewRequest(http.MethodPost, "/api/v1/purge-closed", nil)
+	apiPurge.Header.Set("Authorization", "Bearer admin-secret-token-0123456789")
+	apiPurgeRec := httptest.NewRecorder()
+	srv.ServeHTTP(apiPurgeRec, apiPurge)
+	if apiPurgeRec.Code != http.StatusOK || !strings.Contains(apiPurgeRec.Body.String(), `"deleted_releases":1`) {
+		t.Fatalf("unexpected /api/v1/purge-closed response: %d %s", apiPurgeRec.Code, apiPurgeRec.Body.String())
+	}
+}
+
 var _ = io.Discard
 var _ = filepath.Join

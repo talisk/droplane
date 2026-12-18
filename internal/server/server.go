@@ -25,13 +25,23 @@ import (
 
 // Server serves the Droplane acceptance hub, public preview routes, REST API, and Admin UI.
 type Server struct {
-	cfg      Config
-	store    *store.Store
-	notifier *notify.Client
-	mux      *http.ServeMux
-	tmpl     *template.Template
-	now      func() time.Time
-	stopGC   chan struct{}
+	cfg       Config
+	store     *store.Store
+	notifier  *notify.Client
+	mux       *http.ServeMux
+	tmpl      *template.Template
+	now       func() time.Time
+	startedAt time.Time
+	stopGC    chan struct{}
+}
+
+// StorageReport summarizes actual disk footprint and reclaimable directories.
+type StorageReport struct {
+	ArtifactDiskBytes int64 `json:"artifact_disk_bytes"`
+	ArtifactDirCount  int   `json:"artifact_dir_count"`
+	ReclaimableDirs   int   `json:"reclaimable_dirs"`
+	ReclaimableBytes  int64 `json:"reclaimable_bytes"`
+	DBBytes           int64 `json:"db_bytes"`
 }
 
 // New initializes storage, templates, routes, and background GC support.
@@ -52,8 +62,32 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 
+	styleCSSURL := "/static/style.css"
+	if cssBytes, readErr := ui.FS.ReadFile("static/style.css"); readErr == nil && len(cssBytes) > 0 {
+		sum := sha256.Sum256(cssBytes)
+		styleCSSURL = "/static/style.css?v=" + hex.EncodeToString(sum[:4])
+	}
+
 	funcMap := template.FuncMap{
-		"formatBytes": formatBytes,
+		"staticCSS":      func() string { return styleCSSURL },
+		"formatBytes":    formatBytes,
+		"formatDuration": formatHumanDuration,
+		"kindLabel": func(k string) string {
+			return model.Kind(k).Label()
+		},
+		"shortToken": func(tok string) string {
+			if len(tok) > 10 {
+				return tok[:10] + "…"
+			}
+			return tok
+		},
+		"truncate": func(s string, max int) string {
+			r := []rune(strings.TrimSpace(s))
+			if max <= 0 || len(r) <= max {
+				return string(r)
+			}
+			return string(r[:max]) + "…"
+		},
 		"formatTime": func(t time.Time) string {
 			return t.UTC().Format("2006-01-02 15:04 UTC")
 		},
@@ -85,10 +119,11 @@ func New(cfg Config) (*Server, error) {
 			WebhookURL: cfg.WebhookURL,
 			BarkURL:    cfg.BarkURL,
 		},
-		mux:    http.NewServeMux(),
-		tmpl:   tmpl,
-		now:    func() time.Time { return time.Now().UTC() },
-		stopGC: make(chan struct{}),
+		mux:       http.NewServeMux(),
+		tmpl:      tmpl,
+		now:       func() time.Time { return time.Now().UTC() },
+		startedAt: time.Now().UTC(),
+		stopGC:    make(chan struct{}),
 	}
 	s.registerRoutes()
 	return s, nil
@@ -138,7 +173,8 @@ func (s *Server) RunGC(ctx context.Context) (purged int, reclaimed int64, err er
 	}
 	for _, token := range tokens {
 		dir := s.artifactDir(token)
-		if sz := dirSize(dir); sz > 0 {
+		if _, statErr := os.Stat(dir); statErr == nil {
+			sz := dirSize(dir)
 			if rmErr := os.RemoveAll(dir); rmErr == nil {
 				purged++
 				reclaimed += sz
@@ -164,6 +200,103 @@ func (s *Server) RunGC(ctx context.Context) (purged int, reclaimed int64, err er
 		}
 	}
 	return purged, reclaimed, nil
+}
+
+// InspectStorage audits actual disk usage under DataDir/artifacts and SQLite files.
+func (s *Server) InspectStorage(ctx context.Context) StorageReport {
+	var rep StorageReport
+	activeSet, err := s.store.ListActiveTokenSet(ctx, s.now())
+	if err != nil {
+		activeSet = map[string]struct{}{}
+	}
+	artRoot := filepath.Join(s.cfg.DataDir, "artifacts")
+	if entries, err := os.ReadDir(artRoot); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			sz := dirSize(filepath.Join(artRoot, e.Name()))
+			rep.ArtifactDirCount++
+			rep.ArtifactDiskBytes += sz
+			if _, ok := activeSet[e.Name()]; !ok {
+				rep.ReclaimableDirs++
+				rep.ReclaimableBytes += sz
+			}
+		}
+	}
+	for _, name := range []string{"droplane.db", "droplane.db-wal", "droplane.db-shm"} {
+		if fi, err := os.Stat(filepath.Join(s.cfg.DataDir, name)); err == nil && !fi.IsDir() {
+			rep.DBBytes += fi.Size()
+		}
+	}
+	return rep
+}
+
+// RevokeBatch revokes multiple releases and deletes their artifact directories.
+func (s *Server) RevokeBatch(ctx context.Context, rawTokens []string) (revoked int, reclaimed int64, err error) {
+	now := s.now()
+	seen := make(map[string]struct{}, len(rawTokens))
+	for _, raw := range rawTokens {
+		tok, ok := model.NormalizeToken(raw)
+		if !ok {
+			continue
+		}
+		if _, dup := seen[tok]; dup {
+			continue
+		}
+		seen[tok] = struct{}{}
+		if revErr := s.store.Revoke(ctx, tok, now); revErr != nil {
+			continue
+		}
+		dir := s.artifactDir(tok)
+		sz := dirSize(dir)
+		_ = os.RemoveAll(dir)
+		revoked++
+		reclaimed += sz
+	}
+	return revoked, reclaimed, nil
+}
+
+// PruneOldReleases keeps the newest keepLatest active releases per (app_slug, kind)
+// and revokes + deletes all older active releases. If appSlug is empty, applies globally.
+func (s *Server) PruneOldReleases(ctx context.Context, appSlug string, keepLatest int) (revoked int, reclaimed int64, err error) {
+	if keepLatest < 1 {
+		return 0, 0, fmt.Errorf("keepLatest must be >= 1")
+	}
+	targets, err := s.store.ListOldActiveByRetention(ctx, appSlug, keepLatest, s.now())
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(targets) == 0 {
+		return 0, 0, nil
+	}
+	return s.RevokeBatch(ctx, targets)
+}
+
+// PurgeClosedRecords removes all expired/revoked/orphan files on disk and deletes closed DB rows.
+func (s *Server) PurgeClosedRecords(ctx context.Context) (filesPurged int, reclaimed int64, deletedReleases int64, deletedGroups int64, err error) {
+	filesPurged, reclaimed, err = s.RunGC(ctx)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	deletedReleases, deletedGroups, err = s.store.PurgeClosed(ctx, s.now())
+	return filesPurged, reclaimed, deletedReleases, deletedGroups, err
+}
+
+// RevokeGroupCascade revokes a release group and optionally revokes + deletes all child releases.
+func (s *Server) RevokeGroupCascade(ctx context.Context, token string, revokeChildren bool) (revokedChildren int, reclaimed int64, err error) {
+	grp, err := s.store.GetGroup(ctx, token)
+	if err != nil {
+		return 0, 0, err
+	}
+	now := s.now()
+	if err := s.store.RevokeGroup(ctx, token, now); err != nil {
+		return 0, 0, err
+	}
+	if revokeChildren {
+		revokedChildren, reclaimed, err = s.RevokeBatch(ctx, grp.ReleaseTokens)
+	}
+	return revokedChildren, reclaimed, err
 }
 
 func (s *Server) registerRoutes() {
@@ -199,6 +332,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/groups/{token}", s.handleAPIDeleteGroup)
 	s.mux.HandleFunc("GET /api/v1/stats", s.handleAPIStats)
 	s.mux.HandleFunc("POST /api/v1/gc", s.handleAPIGC)
+	s.mux.HandleFunc("POST /api/v1/prune", s.handleAPIPrune)
+	s.mux.HandleFunc("POST /api/v1/purge-closed", s.handleAPIPurgeClosed)
 
 	// Private Admin UI.
 	s.mux.HandleFunc("GET /admin", s.handleAdminIndex)
@@ -206,8 +341,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /admin/login", s.handleAdminLogin)
 	s.mux.HandleFunc("POST /admin/logout", s.handleAdminLogout)
 	s.mux.HandleFunc("POST /admin/revoke/{token}", s.handleAdminRevoke)
+	s.mux.HandleFunc("POST /admin/revoke-batch", s.handleAdminRevokeBatch)
+	s.mux.HandleFunc("POST /admin/prune", s.handleAdminPrune)
 	s.mux.HandleFunc("POST /admin/groups/revoke/{token}", s.handleAdminRevokeGroup)
 	s.mux.HandleFunc("POST /admin/gc", s.handleAdminGC)
+	s.mux.HandleFunc("POST /admin/purge-closed", s.handleAdminPurgeClosed)
 
 	// Default catch-all returns 404 so root & unknown paths never enumerate releases.
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -369,4 +507,30 @@ func formatBytes(n int64) string {
 		exp++
 	}
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
+func formatHumanDuration(d time.Duration) string {
+	if d <= 0 {
+		return "永不过期"
+	}
+	if d >= 24*time.Hour {
+		days := int(d / (24 * time.Hour))
+		remHours := int((d % (24 * time.Hour)) / time.Hour)
+		if remHours == 0 {
+			return fmt.Sprintf("%d 天", days)
+		}
+		return fmt.Sprintf("%d 天 %d 小时", days, remHours)
+	}
+	if d >= time.Hour {
+		hours := int(d / time.Hour)
+		remMins := int((d % time.Hour) / time.Minute)
+		if remMins == 0 {
+			return fmt.Sprintf("%d 小时", hours)
+		}
+		return fmt.Sprintf("%d 小时 %d 分钟", hours, remMins)
+	}
+	if d >= time.Minute {
+		return fmt.Sprintf("%d 分钟", int(d/time.Minute))
+	}
+	return fmt.Sprintf("%d 秒", int(d/time.Second))
 }

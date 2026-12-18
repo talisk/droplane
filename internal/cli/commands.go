@@ -89,6 +89,8 @@ iOS publish modes (--mode):
 
 func runServe(args []string, stdout, stderr io.Writer) int {
 	cfg := server.DefaultConfig()
+	cfg.Version = Version
+	cfg.Commit = Commit
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "HTTP listen address")

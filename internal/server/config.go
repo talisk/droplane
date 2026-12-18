@@ -29,6 +29,8 @@ type Config struct {
 	WebhookURL        string
 	BarkURL           string
 	ZSign             signer.ZSignConfig
+	Version           string
+	Commit            string
 }
 
 // DefaultConfig loads sensible defaults and environment overrides.

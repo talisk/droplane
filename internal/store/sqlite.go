@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -18,21 +20,39 @@ import (
 // ErrNotFound is returned when a release token does not exist.
 var ErrNotFound = errors.New("release not found")
 
-// Stats summarizes storage and release counts.
+// Stats summarizes storage, app, group, and release counts.
 type Stats struct {
-	TotalReleases   int64 `json:"total_releases"`
-	ActiveReleases  int64 `json:"active_releases"`
-	TotalApps       int64 `json:"total_apps"`
-	TotalBytes      int64 `json:"total_bytes"`
-	TotalDownloads  int64 `json:"total_downloads"`
+	TotalReleases  int64 `json:"total_releases"`
+	ActiveReleases int64 `json:"active_releases"`
+	ClosedReleases int64 `json:"closed_releases"`
+	TotalApps      int64 `json:"total_apps"`
+	ActiveApps     int64 `json:"active_apps"`
+	ActiveGroups   int64 `json:"active_groups"`
+	ClosedGroups   int64 `json:"closed_groups"`
+	TotalBytes     int64 `json:"total_bytes"`
+	TotalDownloads int64 `json:"total_downloads"`
+}
+
+// AppSummary aggregates active/closed release counts, disk usage, and platforms per app_slug.
+type AppSummary struct {
+	AppSlug        string    `json:"app_slug"`
+	AppName        string    `json:"app_name"`
+	ActiveCount    int64     `json:"active_count"`
+	ClosedCount    int64     `json:"closed_count"`
+	ActiveBytes    int64     `json:"active_bytes"`
+	TotalDownloads int64     `json:"total_downloads"`
+	LatestCreated  time.Time `json:"latest_created"`
+	ActiveKinds    []string  `json:"active_kinds"`
 }
 
 // ListFilter narrows release queries.
 type ListFilter struct {
 	AppSlug       string
 	Kind          model.Kind
+	Query         string
 	IncludeClosed bool
 	Limit         int
+	Now           time.Time
 }
 
 // Store wraps SQLite persistence for Droplane.
@@ -172,8 +192,12 @@ WHERE token = ?
 // List returns releases ordered newest first.
 func (s *Store) List(ctx context.Context, f ListFilter) ([]*model.Release, error) {
 	limit := f.Limit
-	if limit <= 0 || limit > 500 {
+	if limit <= 0 || limit > 1000 {
 		limit = 100
+	}
+	now := f.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
 	}
 	query := `
 SELECT token, app_slug, app_name, kind, version, build_number, bundle_id, channel,
@@ -191,12 +215,28 @@ WHERE 1=1
 		query += " AND kind = ?"
 		args = append(args, string(f.Kind))
 	}
-	if !f.IncludeClosed {
-		nowUnix := time.Now().UTC().Unix()
-		query += " AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)"
-		args = append(args, nowUnix)
+	if q := strings.TrimSpace(f.Query); q != "" {
+		pat := "%" + escapeLike(strings.ToLower(q)) + "%"
+		query += ` AND (
+			LOWER(app_slug) LIKE ? ESCAPE '\' OR
+			LOWER(app_name) LIKE ? ESCAPE '\' OR
+			LOWER(token) LIKE ? ESCAPE '\' OR
+			LOWER(version) LIKE ? ESCAPE '\' OR
+			LOWER(build_number) LIKE ? ESCAPE '\' OR
+			LOWER(bundle_id) LIKE ? ESCAPE '\' OR
+			LOWER(notes) LIKE ? ESCAPE '\' OR
+			LOWER(branch) LIKE ? ESCAPE '\' OR
+			LOWER(file_name) LIKE ? ESCAPE '\'
+		)`
+		for i := 0; i < 9; i++ {
+			args = append(args, pat)
+		}
 	}
-	query += " ORDER BY created_at DESC LIMIT ?"
+	if !f.IncludeClosed {
+		query += " AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)"
+		args = append(args, now.UTC().Unix())
+	}
+	query += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
 	args = append(args, limit)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
@@ -301,7 +341,7 @@ LIMIT -1 OFFSET ?
 	return tokens, rows.Err()
 }
 
-// Stats returns aggregate metrics across releases.
+// Stats returns aggregate metrics across releases and release groups.
 func (s *Store) Stats(ctx context.Context, now time.Time) (Stats, error) {
 	var st Stats
 	nowUnix := now.UTC().Unix()
@@ -310,11 +350,202 @@ SELECT
 	COUNT(*),
 	COALESCE(SUM(CASE WHEN revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) THEN 1 ELSE 0 END), 0),
 	COUNT(DISTINCT app_slug),
+	COUNT(DISTINCT CASE WHEN revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) THEN app_slug END),
 	COALESCE(SUM(CASE WHEN revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) THEN file_size ELSE 0 END), 0),
 	COALESCE(SUM(download_count), 0)
 FROM releases
-`, nowUnix, nowUnix).Scan(&st.TotalReleases, &st.ActiveReleases, &st.TotalApps, &st.TotalBytes, &st.TotalDownloads)
-	return st, err
+`, nowUnix, nowUnix, nowUnix).Scan(
+		&st.TotalReleases, &st.ActiveReleases, &st.TotalApps, &st.ActiveApps, &st.TotalBytes, &st.TotalDownloads,
+	)
+	if err != nil {
+		return st, err
+	}
+	st.ClosedReleases = st.TotalReleases - st.ActiveReleases
+
+	var totalGroups int64
+	if err := s.db.QueryRowContext(ctx, `
+SELECT
+	COUNT(*),
+	COALESCE(SUM(CASE WHEN revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) THEN 1 ELSE 0 END), 0)
+FROM release_groups
+`, nowUnix).Scan(&totalGroups, &st.ActiveGroups); err != nil {
+		return st, err
+	}
+	st.ClosedGroups = totalGroups - st.ActiveGroups
+	return st, nil
+}
+
+// ListAppSummaries returns per-app active/closed counts, disk usage, and platforms.
+func (s *Store) ListAppSummaries(ctx context.Context, now time.Time) ([]AppSummary, error) {
+	nowUnix := now.UTC().Unix()
+	const q = `
+SELECT
+	r.app_slug,
+	COALESCE((
+		SELECT r2.app_name FROM releases r2
+		WHERE r2.app_slug = r.app_slug
+		ORDER BY r2.created_at DESC, r2.rowid DESC LIMIT 1
+	), r.app_slug) AS app_name,
+	COALESCE(SUM(CASE WHEN r.revoked_at IS NULL AND (r.expires_at IS NULL OR r.expires_at > ?) THEN 1 ELSE 0 END), 0) AS active_count,
+	COALESCE(SUM(CASE WHEN r.revoked_at IS NOT NULL OR (r.expires_at IS NOT NULL AND r.expires_at <= ?) THEN 1 ELSE 0 END), 0) AS closed_count,
+	COALESCE(SUM(CASE WHEN r.revoked_at IS NULL AND (r.expires_at IS NULL OR r.expires_at > ?) THEN r.file_size ELSE 0 END), 0) AS active_bytes,
+	COALESCE(SUM(r.download_count), 0) AS total_downloads,
+	MAX(r.created_at) AS latest_created,
+	COALESCE(GROUP_CONCAT(DISTINCT CASE WHEN r.revoked_at IS NULL AND (r.expires_at IS NULL OR r.expires_at > ?) THEN r.kind END), '') AS active_kinds
+FROM releases r
+GROUP BY r.app_slug
+ORDER BY active_count DESC, active_bytes DESC, latest_created DESC
+`
+	rows, err := s.db.QueryContext(ctx, q, nowUnix, nowUnix, nowUnix, nowUnix)
+	if err != nil {
+		return nil, fmt.Errorf("list app summaries: %w", err)
+	}
+	defer rows.Close()
+
+	var out []AppSummary
+	for rows.Next() {
+		var (
+			item          AppSummary
+			latestUnix    int64
+			activeKindCSV string
+		)
+		if err := rows.Scan(
+			&item.AppSlug, &item.AppName, &item.ActiveCount, &item.ClosedCount,
+			&item.ActiveBytes, &item.TotalDownloads, &latestUnix, &activeKindCSV,
+		); err != nil {
+			return nil, err
+		}
+		item.LatestCreated = time.Unix(latestUnix, 0).UTC()
+		if activeKindCSV != "" {
+			for _, part := range strings.Split(activeKindCSV, ",") {
+				if k := strings.TrimSpace(part); k != "" {
+					item.ActiveKinds = append(item.ActiveKinds, k)
+				}
+			}
+			sortKinds(item.ActiveKinds)
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// ListOldActiveByRetention returns active release tokens older than the newest keepLatest
+// per (app_slug, kind). If appSlug is non-empty, restricts to that app.
+func (s *Store) ListOldActiveByRetention(ctx context.Context, appSlug string, keepLatest int, now time.Time) ([]string, error) {
+	if keepLatest < 0 {
+		return nil, nil
+	}
+	query := `
+WITH ranked AS (
+	SELECT token,
+	       ROW_NUMBER() OVER (PARTITION BY app_slug, kind ORDER BY created_at DESC, rowid DESC) AS rn
+	FROM releases
+	WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
+`
+	args := []any{now.UTC().Unix()}
+	if appSlug != "" {
+		query += " AND app_slug = ?"
+		args = append(args, appSlug)
+	}
+	query += `
+)
+SELECT token FROM ranked
+WHERE rn > ?
+ORDER BY rn ASC
+`
+	args = append(args, keepLatest)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list retention prune targets: %w", err)
+	}
+	defer rows.Close()
+	var tokens []string
+	for rows.Next() {
+		var tok string
+		if err := rows.Scan(&tok); err != nil {
+			return nil, err
+		}
+		tokens = append(tokens, tok)
+	}
+	return tokens, rows.Err()
+}
+
+// ListActiveTokenSet returns a map of all currently active release tokens for fast disk auditing.
+func (s *Store) ListActiveTokenSet(ctx context.Context, now time.Time) (map[string]struct{}, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT token FROM releases WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`,
+		now.UTC().Unix(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	set := make(map[string]struct{})
+	for rows.Next() {
+		var tok string
+		if err := rows.Scan(&tok); err != nil {
+			return nil, err
+		}
+		set[tok] = struct{}{}
+	}
+	return set, rows.Err()
+}
+
+// PurgeClosed permanently removes expired or revoked records from releases and release_groups.
+func (s *Store) PurgeClosed(ctx context.Context, now time.Time) (deletedReleases int64, deletedGroups int64, err error) {
+	nowUnix := now.UTC().Unix()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	resRel, err := tx.ExecContext(ctx,
+		`DELETE FROM releases WHERE revoked_at IS NOT NULL OR (expires_at IS NOT NULL AND expires_at <= ?)`,
+		nowUnix,
+	)
+	if err != nil {
+		return 0, 0, fmt.Errorf("purge closed releases: %w", err)
+	}
+	deletedReleases, _ = resRel.RowsAffected()
+
+	resGrp, err := tx.ExecContext(ctx,
+		`DELETE FROM release_groups WHERE revoked_at IS NOT NULL OR (expires_at IS NOT NULL AND expires_at <= ?)`,
+		nowUnix,
+	)
+	if err != nil {
+		return 0, 0, fmt.Errorf("purge closed groups: %w", err)
+	}
+	deletedGroups, _ = resGrp.RowsAffected()
+
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return deletedReleases, deletedGroups, nil
+}
+
+func escapeLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}
+
+func sortKinds(kinds []string) {
+	order := map[string]int{
+		string(model.KindWeb):           1,
+		string(model.KindAndroid):       2,
+		string(model.KindIOSAdHoc):      3,
+		string(model.KindIOSTestFlight): 4,
+		string(model.KindIOSTrollStore): 5,
+	}
+	sort.Slice(kinds, func(i, j int) bool {
+		oi, okI := order[kinds[i]]
+		oj, okJ := order[kinds[j]]
+		if okI && okJ && oi != oj {
+			return oi < oj
+		}
+		return kinds[i] < kinds[j]
+	})
 }
 
 type scanner interface {
@@ -401,8 +632,16 @@ WHERE token = ?
 
 // ListGroups returns release groups ordered newest first.
 func (s *Store) ListGroups(ctx context.Context, appSlug string, includeClosed bool, limit int) ([]*model.ReleaseGroup, error) {
+	return s.ListGroupsAt(ctx, appSlug, "", includeClosed, limit, time.Now().UTC())
+}
+
+// ListGroupsAt returns release groups filtered by app, optional keyword, and explicit reference time.
+func (s *Store) ListGroupsAt(ctx context.Context, appSlug, keyword string, includeClosed bool, limit int, now time.Time) ([]*model.ReleaseGroup, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
 	}
 	query := `
 SELECT token, app_slug, app_name, version, notes, release_tokens_json, created_at, expires_at, revoked_at
@@ -414,12 +653,24 @@ WHERE 1=1
 		query += " AND app_slug = ?"
 		args = append(args, appSlug)
 	}
-	if !includeClosed {
-		nowUnix := time.Now().UTC().Unix()
-		query += " AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)"
-		args = append(args, nowUnix)
+	if q := strings.TrimSpace(keyword); q != "" {
+		pat := "%" + escapeLike(strings.ToLower(q)) + "%"
+		query += ` AND (
+			LOWER(app_slug) LIKE ? ESCAPE '\' OR
+			LOWER(app_name) LIKE ? ESCAPE '\' OR
+			LOWER(token) LIKE ? ESCAPE '\' OR
+			LOWER(version) LIKE ? ESCAPE '\' OR
+			LOWER(notes) LIKE ? ESCAPE '\'
+		)`
+		for i := 0; i < 5; i++ {
+			args = append(args, pat)
+		}
 	}
-	query += " ORDER BY created_at DESC LIMIT ?"
+	if !includeClosed {
+		query += " AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)"
+		args = append(args, now.UTC().Unix())
+	}
+	query += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
 	args = append(args, limit)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)

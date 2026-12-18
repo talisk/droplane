@@ -5,13 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow, noarchive">
   <title>{{.Release.AppName}} · Droplane</title>
-  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="{{staticCSS}}">
 </head>
 <body>
   <div class="wrap">
     <div class="brand-bar">
-      <span class="brand-mark"><span class="brand-dot"></span>Droplane</span>
-      <span>{{if .Release.ExpiresAt}}有效期至 {{formatTimePtr .Release.ExpiresAt}}{{else}}长期有效{{end}}</span>
+      <span class="brand-mark">
+        <span class="brand-glyph"></span>
+        <span>Droplane</span>
+      </span>
+      <span class="num">{{if .Release.ExpiresAt}}有效期至 {{formatTimePtr .Release.ExpiresAt}}{{else}}长期有效{{end}}</span>
     </div>
 
     <div id="inapp-banner" class="banner hidden">
@@ -27,19 +30,19 @@
         {{else}}
           <div class="app-icon-placeholder">{{if .IsWeb}}W{{else if .IsAndroid}}A{{else}}i{{end}}</div>
         {{end}}
-        <div style="min-width:0">
+        <div style="min-width:0; flex:1;">
           <h1 class="title">{{.Release.AppName}}</h1>
           {{if .Release.BundleID}}
             <p class="subtitle mono">{{.Release.BundleID}}</p>
           {{else}}
-            <p class="subtitle">{{.Release.AppSlug}}</p>
+            <p class="subtitle mono">{{.Release.AppSlug}}</p>
           {{end}}
           <div class="badges">
-            {{if .IsWeb}}<span class="badge badge-web">Web Preview</span>{{end}}
-            {{if .IsAndroid}}<span class="badge badge-android">Android APK</span>{{end}}
-            {{if .IsAdHoc}}<span class="badge badge-ios">iOS Ad-Hoc OTA</span>{{end}}
-            {{if .IsTroll}}<span class="badge badge-troll">iOS TrollStore</span>{{end}}
-            {{if .IsTF}}<span class="badge badge-tf">iOS TestFlight</span>{{end}}
+            {{if .IsWeb}}<span class="badge">Web Preview</span>{{end}}
+            {{if .IsAndroid}}<span class="badge">Android APK</span>{{end}}
+            {{if .IsAdHoc}}<span class="badge">iOS Ad-Hoc OTA</span>{{end}}
+            {{if .IsTroll}}<span class="badge">iOS TrollStore</span>{{end}}
+            {{if .IsTF}}<span class="badge">iOS TestFlight</span>{{end}}
             {{if .Release.Version}}
               <span class="badge">v{{.Release.Version}}{{if .Release.BuildNumber}} ({{.Release.BuildNumber}}){{end}}</span>
             {{else if .Release.BuildNumber}}
@@ -106,25 +109,25 @@
 
       <div class="qr-box">
         {{if .IsAdHoc}}
-          <div style="display:flex;gap:20px;flex-wrap:wrap;justify-content:center;">
-            <div style="display:flex;flex-direction:column;align-items:center;">
+          <div class="qr-grid">
+            <div class="qr-item">
               <div class="qr-frame">{{.QRInstallSVG}}</div>
-              <div class="qr-caption"><strong>iOS 相机直装码</strong>（扫码唤起 iTunes 直接安装）</div>
+              <div class="qr-caption"><strong>iOS 相机直装码</strong><br>扫码唤起 iTunes 直接安装</div>
             </div>
-            <div style="display:flex;flex-direction:column;align-items:center;">
+            <div class="qr-item">
               <div class="qr-frame">{{.QRSVG}}</div>
-              <div class="qr-caption">验收落地页二维码（查看版本与说明）</div>
+              <div class="qr-caption"><strong>验收落地页二维码</strong><br>查看版本说明与校验信息</div>
             </div>
           </div>
         {{else if .IsTroll}}
-          <div style="display:flex;gap:20px;flex-wrap:wrap;justify-content:center;">
-            <div style="display:flex;flex-direction:column;align-items:center;">
+          <div class="qr-grid">
+            <div class="qr-item">
               <div class="qr-frame">{{.QRInstallSVG}}</div>
-              <div class="qr-caption"><strong>TrollStore 直拉码</strong>（需开启 URL Scheme）</div>
+              <div class="qr-caption"><strong>TrollStore 直拉码</strong><br>需开启 URL Scheme</div>
             </div>
-            <div style="display:flex;flex-direction:column;align-items:center;">
+            <div class="qr-item">
               <div class="qr-frame">{{.QRSVG}}</div>
-              <div class="qr-caption">验收落地页二维码（下载 .tipa 备用）</div>
+              <div class="qr-caption"><strong>验收落地页二维码</strong><br>下载 .tipa 备用</div>
             </div>
           </div>
         {{else}}
@@ -139,7 +142,7 @@
       <div class="sibling-bar">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
           <span class="notes-title" style="margin:0;">同版本其他平台 / 安装方式</span>
-          <a href="{{.ParentGroupURL}}" style="font-size:12px;color:var(--accent);font-weight:600;text-decoration:none;">进入多端智能分流页 →</a>
+          <a class="link-action" href="{{.ParentGroupURL}}">进入多端智能分流页 →</a>
         </div>
         {{if .Siblings}}
         <div class="sibling-chips">
@@ -207,7 +210,7 @@
       </div>
     </div>
 
-    <div class="footer">Powered by Droplane · 仅限持链接验收</div>
+    <div class="footer">Droplane · 仅限持链接验收</div>
   </div>
 
   <script>
@@ -256,7 +259,7 @@
         (iosVer.major < 17 || (iosVer.major === 17 && iosVer.minor === 0 && iosVer.patch === 0));
       var warn = document.getElementById("os-warn-banner");
       if (warn) {
-        var suffix = groupUrl ? ' <a href="' + groupUrl + '" style="color:inherit;font-weight:700;text-decoration:underline;">点此切换到适配本机的版本 →</a>' : "";
+        var suffix = groupUrl ? ' <a href="' + groupUrl + '" style="color:inherit;font-weight:600;text-decoration:underline;">点此切换到适配本机的版本 →</a>' : "";
         if (kind === "ios-trollstore" && isIOS && !trollEligible) {
           warn.innerHTML = "检测到当前设备为 <strong>" + iosDisplay + "</strong>，不支持 TrollStore（点击上方按钮会误跳系统「放大器」App）；请改用 <strong>iOS Ad-Hoc OTA</strong> 或 <strong>TestFlight</strong> 安装。" + suffix;
           warn.classList.remove("hidden");

@@ -4,77 +4,287 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow, noarchive">
-  <title>Droplane Admin</title>
-  <link rel="stylesheet" href="/static/style.css">
+  <title>Droplane Console</title>
+  <link rel="stylesheet" href="{{staticCSS}}">
 </head>
 <body>
   {{if not .Authenticated}}
-  <div class="wrap" style="padding-top: 72px;">
+  <div class="wrap-narrow">
     <div class="card">
-      <div class="brand-mark" style="font-size:18px; margin-bottom:14px;">
-        <span class="brand-dot"></span>Droplane 管理台
+      <div class="brand-mark" style="margin-bottom: 6px;">
+        <span class="brand-glyph"></span>
+        <span>Droplane</span>
+        <span class="brand-sep">/</span>
+        <span class="brand-env">Console</span>
       </div>
+      <p class="subtitle" style="margin-bottom: 18px;">请输入管理员令牌以访问部署管理台。</p>
       {{if .Error}}
         <div class="banner">认证失败：{{.Error}}</div>
       {{end}}
-      <form method="post" action="/admin/login" class="actions">
-        <input type="password" name="token" placeholder="输入 DROPLANE_ADMIN_TOKEN" required autofocus>
+      <form method="post" action="/admin/login" class="actions" style="margin: 0;">
+        <input type="password" name="token" placeholder="输入 DROPLANE_ADMIN_TOKEN" required autofocus style="width: 100%; padding: 9px 12px;">
         <button type="submit" class="btn btn-primary">登录管理台</button>
       </form>
     </div>
+    <div class="footer">Droplane · Private Administration</div>
   </div>
   {{else}}
   <div class="wrap-wide">
     <div class="brand-bar">
-      <span class="brand-mark" style="font-size:18px;"><span class="brand-dot"></span>Droplane 管理台</span>
-      <div class="row-actions">
-        <form method="post" action="/admin/gc" style="margin:0">
-          <button type="submit" class="btn btn-secondary btn-sm">立即清理过期文件</button>
+      <div class="brand-mark">
+        <span class="brand-glyph"></span>
+        <span>Droplane</span>
+        <span class="brand-sep">/</span>
+        <span class="brand-env">Console</span>
+      </div>
+      <div class="brand-meta">
+        <span class="mono">{{.Runtime.Version}} ({{shortSHA .Runtime.Commit}})</span>
+        <span>·</span>
+        <span>已运行 {{.Runtime.Uptime}}</span>
+        <form method="post" action="/admin/gc" style="margin:0;">
+          <input type="hidden" name="return_app" value="{{.AppFilter}}">
+          <input type="hidden" name="return_kind" value="{{.KindFilter}}">
+          <input type="hidden" name="return_q" value="{{.QueryFilter}}">
+          <input type="hidden" name="return_all" value="{{if .IncludeClosed}}1{{end}}">
+          <button type="submit" class="btn btn-secondary btn-sm">执行磁盘 GC</button>
         </form>
-        <form method="post" action="/admin/logout" style="margin:0">
-          <button type="submit" class="btn btn-secondary btn-sm">退出</button>
+        <form method="post" action="/admin/logout" style="margin:0;">
+          <button type="submit" class="btn btn-ghost btn-sm">退出</button>
         </form>
       </div>
     </div>
 
     {{if .Notice}}
-      <div class="banner">操作结果：{{.Notice}}</div>
+      <div class="notice-bar">
+        <span>{{.Notice}}</span>
+        <a class="notice-close" href="/admin{{if .HasFilter}}?app={{.AppFilter}}&amp;kind={{.KindFilter}}&amp;q={{.QueryFilter}}{{if .IncludeClosed}}&amp;all=1{{end}}{{end}}">关闭提示</a>
+      </div>
     {{end}}
 
+    <!-- Key Metrics -->
     <div class="stats-grid">
       <div class="stat-card">
         <div class="meta-label">有效发布</div>
-        <div class="stat-num">{{.Stats.ActiveReleases}} <span style="font-size:13px;color:var(--muted);font-weight:500;">/ {{.Stats.TotalReleases}}</span></div>
+        <div class="stat-num">{{.Stats.ActiveReleases}} <span class="stat-unit">/ {{.Stats.TotalReleases}}</span></div>
+        <div class="stat-sub">多端组 {{.Stats.ActiveGroups}} 生效</div>
       </div>
       <div class="stat-card">
-        <div class="meta-label">已登记项目</div>
-        <div class="stat-num">{{.Stats.TotalApps}}</div>
+        <div class="meta-label">已部署项目</div>
+        <div class="stat-num">{{.Stats.ActiveApps}} <span class="stat-unit">/ {{.Stats.TotalApps}}</span></div>
+        <div class="stat-sub">当前在线 / 历史项目</div>
+      </div>
+      <div class="stat-card">
+        <div class="meta-label">存储占用{{if gt .MaxStorageBytes 0}} / {{formatBytes .MaxStorageBytes}}{{end}}</div>
+        <div class="stat-num">{{formatBytes .UsedBytes}}</div>
+        {{if gt .MaxStorageBytes 0}}
+          <div class="progress"><span style="width: {{printf "%.1f" .UsagePct}}%;"></span></div>
+        {{end}}
+        <div class="stat-sub">产物 {{.Storage.ArtifactDirCount}} 目录 · DB {{formatBytes .Storage.DBBytes}}</div>
+      </div>
+      <div class="stat-card">
+        <div class="meta-label">待回收 / 失效</div>
+        <div class="stat-num">{{formatBytes .Storage.ReclaimableBytes}}</div>
+        <div class="stat-sub">孤儿/过期目录 {{.Storage.ReclaimableDirs}} · 失效记录 {{.Stats.ClosedReleases}}</div>
       </div>
       <div class="stat-card">
         <div class="meta-label">累计下载 / 扫码</div>
         <div class="stat-num">{{.Stats.TotalDownloads}}</div>
-      </div>
-      <div class="stat-card">
-        <div class="meta-label">磁盘占用{{if gt .MaxStorageBytes 0}} / {{formatBytes .MaxStorageBytes}}{{end}}</div>
-        <div class="stat-num">{{formatBytes .Stats.TotalBytes}}</div>
-        {{if gt .MaxStorageBytes 0}}
-          <div class="progress"><span style="width: {{printf "%.1f" .UsagePct}}%;"></span></div>
-        {{end}}
+        <div class="stat-sub">单包上限 {{formatBytes .Runtime.MaxUploadBytes}}</div>
       </div>
     </div>
 
-    {{if .Groups}}
-    <div class="card" style="margin-bottom:20px;">
-      <div class="toolbar" style="margin-bottom:10px;">
-        <strong>多端分流发布组（{{len .Groups}}）</strong>
-        <span style="font-size:12px;color:var(--muted);">任意设备扫码自动按操作系统分流推荐</span>
+    <!-- Collapsible Runtime Configuration -->
+    <details class="runtime-panel">
+      <summary>
+        <span>服务运行配置与策略</span>
+        <span class="mono summary-meta">
+          {{if .Runtime.PreviewDomain}}*.{{.Runtime.PreviewDomain}}{{else}}/w/&lt;token&gt;/{{end}}
+          · TTL {{formatDuration .Runtime.DefaultTTL}}
+          · 单应用上限 {{if gt .Runtime.MaxReleasesPerApp 0}}{{.Runtime.MaxReleasesPerApp}}{{else}}不限{{end}}
+        </span>
+      </summary>
+      <div class="runtime-grid">
+        <div class="meta-item">
+          <div class="meta-label">服务基址 (Base URL)</div>
+          <div class="meta-val mono">{{.Runtime.BaseURL}}</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">Web 预览路由</div>
+          <div class="meta-val mono">{{if .Runtime.PreviewDomain}}*.{{.Runtime.PreviewDomain}}{{else}}路径模式 /w/&lt;token&gt;/{{end}}</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">默认有效期 / 定时 GC</div>
+          <div class="meta-val">{{formatDuration .Runtime.DefaultTTL}} / 每 {{formatDuration .Runtime.GCInterval}}</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">自动保留上限</div>
+          <div class="meta-val">{{if gt .Runtime.MaxReleasesPerApp 0}}每应用每平台 {{.Runtime.MaxReleasesPerApp}} 个{{else}}不限制{{end}}</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">通知与签名集成</div>
+          <div class="meta-val">
+            Bark {{if .Runtime.BarkEnabled}}已启用{{else}}未配置{{end}} ·
+            Webhook {{if .Runtime.WebhookEnabled}}已启用{{else}}未配置{{end}} ·
+            zsign {{if .Runtime.ZSignEnabled}}已启用{{else}}未配置{{end}}
+          </div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">上传令牌 / SQLite</div>
+          <div class="meta-val">{{.Runtime.UploadTokenCount}} 个上传令牌 · DB {{formatBytes .Storage.DBBytes}}</div>
+        </div>
+      </div>
+    </details>
+
+    <!-- Artifact Maintenance & Cleanup -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">旧产物清理与存储维护</h2>
+        <span class="panel-sub">所有清理操作立即移除磁盘文件并释放配额</span>
+      </div>
+      <div class="maint-grid">
+        <div class="maint-box">
+          <div>
+            <div class="maint-title">按保留数清理旧产物</div>
+            <div class="maint-desc">按「项目 + 平台」分组，仅保留最新 N 个有效构建，其余更旧产物立即撤销并删盘。</div>
+          </div>
+          <form method="post" action="/admin/prune" class="maint-form" onsubmit="return confirm('确认按当前保留策略撤销并删除更旧的产物文件？');">
+            <input type="hidden" name="return_app" value="{{.AppFilter}}">
+            <input type="hidden" name="return_kind" value="{{.KindFilter}}">
+            <input type="hidden" name="return_q" value="{{.QueryFilter}}">
+            <input type="hidden" name="return_all" value="{{if .IncludeClosed}}1{{end}}">
+            <select name="app" class="input-sm">
+              <option value="">全部应用</option>
+              {{range .Apps}}
+                <option value="{{.AppSlug}}" {{if eq $.AppFilter .AppSlug}}selected{{end}}>{{.AppName}} ({{.AppSlug}})</option>
+              {{end}}
+            </select>
+            <select name="keep" class="input-sm">
+              <option value="1">保留最新 1 个</option>
+              <option value="2">保留最新 2 个</option>
+              <option value="3" selected>保留最新 3 个</option>
+              <option value="5">保留最新 5 个</option>
+              <option value="10">保留最新 10 个</option>
+            </select>
+            <button type="submit" class="btn btn-danger btn-sm">清理旧产物</button>
+          </form>
+        </div>
+
+        <div class="maint-box">
+          <div>
+            <div class="maint-title">回收过期与孤儿目录</div>
+            <div class="maint-desc">扫描并删除已过期、已撤销或无数据库记录的残留文件目录（当前待回收 {{.Storage.ReclaimableDirs}} 个 / {{formatBytes .Storage.ReclaimableBytes}}）。</div>
+          </div>
+          <form method="post" action="/admin/gc" class="maint-form">
+            <input type="hidden" name="return_app" value="{{.AppFilter}}">
+            <input type="hidden" name="return_kind" value="{{.KindFilter}}">
+            <input type="hidden" name="return_q" value="{{.QueryFilter}}">
+            <input type="hidden" name="return_all" value="{{if .IncludeClosed}}1{{end}}">
+            <button type="submit" class="btn btn-secondary btn-sm">执行磁盘 GC</button>
+          </form>
+        </div>
+
+        <div class="maint-box">
+          <div>
+            <div class="maint-title">清空已失效历史记录</div>
+            <div class="maint-desc">先执行磁盘 GC，再从 SQLite 彻底删除已过期/已撤销的历史条目（{{.Stats.ClosedReleases}} 条产物 · {{.Stats.ClosedGroups}} 个发布组）。</div>
+          </div>
+          <form method="post" action="/admin/purge-closed" class="maint-form" onsubmit="return confirm('确认永久清空所有已过期及已撤销的历史数据库记录与残留文件？此操作不可撤销。');">
+            <input type="hidden" name="return_app" value="{{.AppFilter}}">
+            <input type="hidden" name="return_kind" value="{{.KindFilter}}">
+            <input type="hidden" name="return_q" value="{{.QueryFilter}}">
+            <input type="hidden" name="return_all" value="{{if .IncludeClosed}}1{{end}}">
+            <button type="submit" class="btn btn-danger btn-sm">清空失效历史</button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- Apps Deployment Overview -->
+    {{if .Apps}}
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">已部署应用概览 <span class="badge">{{len .Apps}}</span></h2>
+        <span class="panel-sub">按应用聚合有效版本、平台分布与磁盘占用</span>
       </div>
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
+              <th>应用 / Slug</th>
+              <th class="col-num">有效 / 失效</th>
+              <th>在线平台</th>
+              <th class="col-num">磁盘占用</th>
+              <th class="col-num">累计下载</th>
+              <th>最近部署</th>
+              <th>快捷管理</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{range .Apps}}
+            <tr>
+              <td>
+                <div class="cell-primary">{{.AppName}}</div>
+                <div class="cell-secondary mono">{{.AppSlug}}</div>
+              </td>
+              <td class="col-num">
+                <span class="cell-primary">{{.ActiveCount}}</span>
+                {{if gt .ClosedCount 0}}<span class="muted"> / {{.ClosedCount}}</span>{{end}}
+              </td>
+              <td>
+                {{if .ActiveKinds}}
+                  <div class="badges" style="margin:0;">
+                    {{range .ActiveKinds}}<span class="badge">{{kindLabel .}}</span>{{end}}
+                  </div>
+                {{else}}
+                  <span class="muted" style="font-size:12px;">无生效产物</span>
+                {{end}}
+              </td>
+              <td class="col-num">{{formatBytes .ActiveBytes}}</td>
+              <td class="col-num">{{.TotalDownloads}}</td>
+              <td class="num" style="white-space:nowrap;">{{formatTime .LatestCreated}}</td>
+              <td>
+                <div class="row-actions">
+                  <a class="link-action" href="/admin?app={{.AppSlug}}{{if $.IncludeClosed}}&amp;all=1{{end}}">查看明细</a>
+                  {{if gt .ActiveCount 1}}
+                  <form method="post" action="/admin/prune" class="row-actions" style="margin:0;" onsubmit="return confirm('确认清理 {{.AppSlug}} 的旧产物？');">
+                    <input type="hidden" name="app" value="{{.AppSlug}}">
+                    <input type="hidden" name="return_app" value="{{$.AppFilter}}">
+                    <input type="hidden" name="return_kind" value="{{$.KindFilter}}">
+                    <input type="hidden" name="return_q" value="{{$.QueryFilter}}">
+                    <input type="hidden" name="return_all" value="{{if $.IncludeClosed}}1{{end}}">
+                    <select name="keep" class="input-sm" aria-label="保留数">
+                      <option value="1">留最新 1</option>
+                      <option value="3" selected>留最新 3</option>
+                      <option value="5">留最新 5</option>
+                    </select>
+                    <button type="submit" class="btn btn-danger btn-xs">清理旧版</button>
+                  </form>
+                  {{end}}
+                </div>
+              </td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    </section>
+    {{end}}
+
+    <!-- Multi-OS Release Groups -->
+    {{if .Groups}}
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">多端分流发布组 <span class="badge">{{len .Groups}}</span></h2>
+        <span class="panel-sub">扫码按终端系统自动分流推荐，支持仅撤销入口或连带删除全部子产物</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>状态</th>
               <th>项目 / 版本</th>
               <th>包含平台</th>
+              <th class="col-num">子产物</th>
               <th>发布 / 有效期</th>
               <th>操作</th>
             </tr>
@@ -83,26 +293,47 @@
             {{range .Groups}}
             <tr>
               <td>
-                <div><strong>{{.AppName}}</strong>{{if .Version}} <span class="badge">v{{.Version}}</span>{{end}}</div>
-                <div class="mono" style="color:var(--muted);">{{.AppSlug}}</div>
+                <span class="status-pill">
+                  <span class="status-dot {{if .IsActive}}is-active{{else if .IsRevoked}}is-revoked{{else}}is-expired{{end}}"></span>
+                  {{if .IsActive}}生效中{{else if .IsRevoked}}已撤销{{else}}已过期{{end}}
+                </span>
+              </td>
+              <td>
+                <div class="cell-primary">{{.AppName}}{{if .Version}} <span class="badge">v{{.Version}}</span>{{end}}</div>
+                <div class="cell-secondary mono">{{.AppSlug}} · {{shortToken .Token}}</div>
               </td>
               <td>
                 <div class="badges" style="margin:0;">
                   {{range .Releases}}<span class="badge">{{.Kind.Label}}</span>{{end}}
                 </div>
               </td>
-              <td>
+              <td class="col-num">{{.ActiveChildren}} / {{.TotalChildren}}</td>
+              <td class="num" style="white-space:nowrap;">
                 <div>{{formatTime .CreatedAt}}</div>
-                <div style="color:var(--muted);font-size:12px;">至 {{formatTimePtr .ExpiresAt}}</div>
+                <div class="cell-secondary">至 {{formatTimePtr .ExpiresAt}}</div>
               </td>
               <td>
                 <div class="row-actions">
-                  <a href="{{.URLs.GroupURL}}" target="_blank" rel="noopener">分流引导页</a>
-                  <a href="{{.URLs.QRPNGURL}}" target="_blank" rel="noopener">万能码</a>
-                  {{if not .RevokedAt}}
-                  <form method="post" action="/admin/groups/revoke/{{.Token}}" style="margin:0" onsubmit="return confirm('确认撤销该发布组链接？');">
-                    <button type="submit" class="btn btn-danger btn-sm">撤销组</button>
-                  </form>
+                  {{if .IsActive}}
+                    <a class="link-action" href="{{.URLs.GroupURL}}" target="_blank" rel="noopener">分流页</a>
+                    <a class="link-action" href="{{.URLs.QRPNGURL}}" target="_blank" rel="noopener">万能码</a>
+                  {{end}}
+                  {{if .IsActive}}
+                    <form method="post" action="/admin/groups/revoke/{{.Token}}" style="margin:0;" onsubmit="return confirm('仅撤销该发布组分流入口（子产物独立链接保留）？');">
+                      <input type="hidden" name="return_app" value="{{$.AppFilter}}">
+                      <input type="hidden" name="return_kind" value="{{$.KindFilter}}">
+                      <input type="hidden" name="return_q" value="{{$.QueryFilter}}">
+                      <input type="hidden" name="return_all" value="{{if $.IncludeClosed}}1{{end}}">
+                      <button type="submit" class="btn btn-secondary btn-xs">仅撤销组</button>
+                    </form>
+                    <form method="post" action="/admin/groups/revoke/{{.Token}}" style="margin:0;" onsubmit="return confirm('确认撤销该发布组并同时删除其包含的 {{.ActiveChildren}} 个生效子产物？');">
+                      <input type="hidden" name="revoke_releases" value="1">
+                      <input type="hidden" name="return_app" value="{{$.AppFilter}}">
+                      <input type="hidden" name="return_kind" value="{{$.KindFilter}}">
+                      <input type="hidden" name="return_q" value="{{$.QueryFilter}}">
+                      <input type="hidden" name="return_all" value="{{if $.IncludeClosed}}1{{end}}">
+                      <button type="submit" class="btn btn-danger btn-xs">撤销并删子包</button>
+                    </form>
                   {{end}}
                 </div>
               </td>
@@ -111,13 +342,28 @@
           </tbody>
         </table>
       </div>
-    </div>
+    </section>
     {{end}}
 
-    <div class="card">
+    <!-- All Releases Inventory -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">全部部署产物明细 <span class="badge">{{len .Releases}}</span></h2>
+        <span class="panel-sub">按时间倒序展示，勾选后可批量撤销并删盘</span>
+      </div>
+
       <div class="toolbar">
-        <form method="get" action="/admin">
-          <input type="text" name="app" value="{{.AppFilter}}" placeholder="按项目 slug 筛选">
+        <form method="get" action="/admin" class="toolbar-form">
+          <input type="search" name="q" value="{{.QueryFilter}}" placeholder="搜索项目 / 版本 / Token / Bundle ID / 备注" style="min-width: 260px;">
+          <select name="app">
+            <option value="">全部项目</option>
+            {{if and .AppFilter (not .AppFilterInList)}}
+              <option value="{{.AppFilter}}" selected>{{.AppFilter}}</option>
+            {{end}}
+            {{range .Apps}}
+              <option value="{{.AppSlug}}" {{if eq $.AppFilter .AppSlug}}selected{{end}}>{{.AppName}} ({{.AppSlug}})</option>
+            {{end}}
+          </select>
           <select name="kind">
             <option value="">全部平台</option>
             <option value="web" {{if eq .KindFilter "web"}}selected{{end}}>Web Preview</option>
@@ -126,61 +372,99 @@
             <option value="ios-trollstore" {{if eq .KindFilter "ios-trollstore"}}selected{{end}}>iOS TrollStore</option>
             <option value="ios-testflight" {{if eq .KindFilter "ios-testflight"}}selected{{end}}>iOS TestFlight</option>
           </select>
-          <label style="font-size:13px;color:var(--muted);display:inline-flex;align-items:center;gap:4px;">
-            <input type="checkbox" name="all" value="1" {{if .IncludeClosed}}checked{{end}}>含已过期/撤销
+          <label class="check-label">
+            <input type="checkbox" name="all" value="1" {{if .IncludeClosed}}checked{{end}}>
+            <span>含已过期/撤销</span>
           </label>
-          <button type="submit" class="btn btn-secondary btn-sm">筛选</button>
+          <button type="submit" class="btn btn-primary btn-sm">筛选</button>
+          {{if .HasFilter}}
+            <a href="/admin" class="btn btn-ghost btn-sm">重置</a>
+          {{end}}
         </form>
-        <div style="font-size:12px;color:var(--muted);">
-          {{if .PreviewDomain}}Web 预览通配域：<span class="mono">*.{{.PreviewDomain}}</span>{{else}}Web 预览：路径模式 <span class="mono">/w/&lt;token&gt;/</span>{{end}}
-          {{if .ZSignEnabled}} · 服务端 zsign 已启用{{end}}
-        </div>
       </div>
+
+      <form id="batch-revoke-form" method="post" action="/admin/revoke-batch" class="batch-bar" onsubmit="return confirmBatchRevoke();">
+        <input type="hidden" name="return_app" value="{{.AppFilter}}">
+        <input type="hidden" name="return_kind" value="{{.KindFilter}}">
+        <input type="hidden" name="return_q" value="{{.QueryFilter}}">
+        <input type="hidden" name="return_all" value="{{if .IncludeClosed}}1{{end}}">
+        <div>
+          <span id="batch-count" class="num">已选择 0 项</span>
+          <span> · 仅可勾选生效中的产物执行批量撤销删盘</span>
+        </div>
+        <button id="batch-submit" type="submit" class="btn btn-danger btn-sm" disabled>批量撤销并删除</button>
+      </form>
 
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>项目 / 应用</th>
+              <th class="col-check"><input type="checkbox" id="select-all" aria-label="全选当前生效产物"></th>
+              <th>状态</th>
+              <th>项目 / 标识</th>
               <th>平台</th>
               <th>版本</th>
-              <th>体积</th>
+              <th class="col-num">体积</th>
               <th>发布 / 有效期</th>
-              <th>下载</th>
+              <th class="col-num">下载</th>
               <th>操作</th>
             </tr>
           </thead>
           <tbody>
             {{if not .Releases}}
-              <tr><td colspan="7" style="text-align:center;color:var(--muted);padding:28px;">暂无发布记录，可使用本机 <code>droplane publish</code> 推送产物。</td></tr>
+              <tr><td colspan="9" class="empty-cell">暂无匹配的部署产物，可使用 <code>droplane publish</code> 推送新版本或调整筛选条件。</td></tr>
             {{end}}
             {{range .Releases}}
             <tr>
+              <td class="col-check">
+                {{if .IsActive}}
+                  <input type="checkbox" class="row-check" form="batch-revoke-form" name="tokens" value="{{.Token}}" aria-label="选择 {{.AppName}} {{.Version}}">
+                {{end}}
+              </td>
               <td>
-                <div><strong>{{.AppName}}</strong></div>
-                <div class="mono" style="color:var(--muted);">{{.AppSlug}}{{if .BundleID}} · {{.BundleID}}{{end}}</div>
+                <span class="status-pill">
+                  <span class="status-dot {{if .IsActive}}is-active{{else if .IsRevoked}}is-revoked{{else}}is-expired{{end}}"></span>
+                  {{if .IsActive}}生效中{{else if .IsRevoked}}已撤销{{else}}已过期{{end}}
+                </span>
+              </td>
+              <td>
+                <div class="cell-primary">{{.AppName}}</div>
+                <div class="cell-secondary mono">
+                  {{.AppSlug}}{{if .BundleID}} · {{.BundleID}}{{end}} · {{shortToken .Token}}
+                </div>
+                {{if or .Branch .Notes}}
+                  <div class="cell-note">
+                    {{if .Branch}}<span class="mono">{{.Branch}}{{if .CommitSHA}}@{{shortSHA .CommitSHA}}{{end}}</span>{{if .Notes}} · {{end}}{{end}}
+                    {{if .Notes}}{{truncate .Notes 64}}{{end}}
+                  </div>
+                {{end}}
               </td>
               <td><span class="badge">{{.Kind.Label}}</span></td>
-              <td>
-                {{if .Version}}v{{.Version}}{{end}}{{if .BuildNumber}} ({{.BuildNumber}}){{end}}
-                {{if .RevokedAt}}<div><span class="badge badge-danger">已撤销</span></div>{{end}}
+              <td class="mono num" style="white-space:nowrap;">
+                {{if .Version}}v{{.Version}}{{else}}-{{end}}{{if .BuildNumber}} ({{.BuildNumber}}){{end}}
               </td>
-              <td>{{if gt .FileSize 0}}{{formatBytes .FileSize}}{{else}}-{{end}}</td>
-              <td>
+              <td class="col-num">{{if gt .FileSize 0}}{{formatBytes .FileSize}}{{else}}-{{end}}</td>
+              <td class="num" style="white-space:nowrap;">
                 <div>{{formatTime .CreatedAt}}</div>
-                <div style="color:var(--muted);font-size:12px;">至 {{formatTimePtr .ExpiresAt}}</div>
+                <div class="cell-secondary">至 {{formatTimePtr .ExpiresAt}}</div>
               </td>
-              <td>{{.DownloadCount}}</td>
+              <td class="col-num">{{.DownloadCount}}</td>
               <td>
                 <div class="row-actions">
-                  <a href="{{.URLs.LandingURL}}" target="_blank" rel="noopener">验收页</a>
-                  {{if .URLs.WebPreviewURL}}<a href="{{.URLs.WebPreviewURL}}" target="_blank" rel="noopener">预览</a>{{end}}
-                  <a href="{{.URLs.QRPNGURL}}" target="_blank" rel="noopener">二维码</a>
-                  {{if .URLs.QRInstallPNGURL}}<a href="{{.URLs.QRInstallPNGURL}}" target="_blank" rel="noopener">直装码</a>{{end}}
-                  {{if not .RevokedAt}}
-                  <form method="post" action="/admin/revoke/{{.Token}}" style="margin:0" onsubmit="return confirm('确认撤销该发布并删除底层文件？');">
-                    <button type="submit" class="btn btn-danger btn-sm">撤销</button>
-                  </form>
+                  {{if .IsActive}}
+                    <a class="link-action" href="{{.URLs.LandingURL}}" target="_blank" rel="noopener">验收页</a>
+                    {{if .URLs.WebPreviewURL}}<a class="link-action" href="{{.URLs.WebPreviewURL}}" target="_blank" rel="noopener">预览</a>{{end}}
+                    <a class="link-action" href="{{.URLs.QRPNGURL}}" target="_blank" rel="noopener">二维码</a>
+                    {{if .URLs.QRInstallPNGURL}}<a class="link-action" href="{{.URLs.QRInstallPNGURL}}" target="_blank" rel="noopener">直装码</a>{{end}}
+                  {{end}}
+                  {{if .IsActive}}
+                    <form method="post" action="/admin/revoke/{{.Token}}" style="margin:0;" onsubmit="return confirm('确认撤销该发布并删除底层产物文件？');">
+                      <input type="hidden" name="return_app" value="{{$.AppFilter}}">
+                      <input type="hidden" name="return_kind" value="{{$.KindFilter}}">
+                      <input type="hidden" name="return_q" value="{{$.QueryFilter}}">
+                      <input type="hidden" name="return_all" value="{{if $.IncludeClosed}}1{{end}}">
+                      <button type="submit" class="btn btn-danger btn-xs">撤销</button>
+                    </form>
                   {{end}}
                 </div>
               </td>
@@ -189,8 +473,45 @@
           </tbody>
         </table>
       </div>
-    </div>
+    </section>
+
+    <div class="footer">Droplane Console · {{.Runtime.Version}} ({{shortSHA .Runtime.Commit}})</div>
   </div>
+
+  <script>
+    (function() {
+      var selectAll = document.getElementById("select-all");
+      var checks = Array.prototype.slice.call(document.querySelectorAll(".row-check"));
+      var countEl = document.getElementById("batch-count");
+      var submitBtn = document.getElementById("batch-submit");
+
+      function syncBatchState() {
+        var selected = checks.filter(function(c) { return c.checked; }).length;
+        if (countEl) countEl.textContent = "已选择 " + selected + " 项";
+        if (submitBtn) submitBtn.disabled = selected === 0;
+        if (selectAll) {
+          selectAll.checked = checks.length > 0 && selected === checks.length;
+          selectAll.indeterminate = selected > 0 && selected < checks.length;
+        }
+      }
+
+      if (selectAll) {
+        if (checks.length === 0) selectAll.disabled = true;
+        selectAll.addEventListener("change", function() {
+          checks.forEach(function(c) { c.checked = selectAll.checked; });
+          syncBatchState();
+        });
+      }
+      checks.forEach(function(c) { c.addEventListener("change", syncBatchState); });
+      syncBatchState();
+
+      window.confirmBatchRevoke = function() {
+        var selected = checks.filter(function(c) { return c.checked; }).length;
+        if (selected === 0) return false;
+        return confirm("确认批量撤销选中的 " + selected + " 个产物并永久删除底层磁盘文件？");
+      };
+    })();
+  </script>
   {{end}}
 </body>
 </html>

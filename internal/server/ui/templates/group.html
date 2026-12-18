@@ -5,13 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow, noarchive">
   <title>{{.Group.AppName}} · 多端安装引导 · Droplane</title>
-  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="{{staticCSS}}">
 </head>
 <body>
   <div class="wrap">
     <div class="brand-bar">
-      <span class="brand-mark"><span class="brand-dot"></span>Droplane</span>
-      <span>{{if .Group.ExpiresAt}}有效期至 {{formatTimePtr .Group.ExpiresAt}}{{else}}长期有效{{end}}</span>
+      <span class="brand-mark">
+        <span class="brand-glyph"></span>
+        <span>Droplane</span>
+      </span>
+      <span class="num">{{if .Group.ExpiresAt}}有效期至 {{formatTimePtr .Group.ExpiresAt}}{{else}}长期有效{{end}}</span>
     </div>
 
     <div id="inapp-banner" class="banner hidden">
@@ -25,19 +28,18 @@
         {{else}}
           <div class="app-icon-placeholder">D</div>
         {{end}}
-        <div style="min-width:0">
+        <div style="min-width:0; flex:1;">
           <h1 class="title">{{.Group.AppName}}</h1>
-          <p class="subtitle">
-            多端智能分流安装页 · 共 {{len .Items}} 个版本
-            {{if .Group.Version}} · v{{.Group.Version}}{{end}}
+          <p class="subtitle num">
+            多端智能分流安装页 · 共 {{len .Items}} 个版本{{if .Group.Version}} · v{{.Group.Version}}{{end}}
           </p>
           <div class="badges">
             {{range .Items}}
-              {{if .IsWeb}}<span class="badge badge-web">Web</span>{{end}}
-              {{if .IsAndroid}}<span class="badge badge-android">Android</span>{{end}}
-              {{if .IsAdHoc}}<span class="badge badge-ios">iOS Ad-Hoc</span>{{end}}
-              {{if .IsTF}}<span class="badge badge-tf">TestFlight</span>{{end}}
-              {{if .IsTroll}}<span class="badge badge-troll">TrollStore</span>{{end}}
+              {{if .IsWeb}}<span class="badge">Web</span>{{end}}
+              {{if .IsAndroid}}<span class="badge">Android</span>{{end}}
+              {{if .IsAdHoc}}<span class="badge">iOS Ad-Hoc</span>{{end}}
+              {{if .IsTF}}<span class="badge">TestFlight</span>{{end}}
+              {{if .IsTroll}}<span class="badge">TrollStore</span>{{end}}
             {{end}}
           </div>
         </div>
@@ -45,7 +47,7 @@
 
       <div id="os-banner" class="os-banner">
         <span class="os-pill" id="os-detected">正在识别当前设备系统…</span>
-        <span style="font-size:12px;color:var(--muted);" id="os-advice">自动匹配最适合的安装方式</span>
+        <span class="muted" id="os-advice">自动匹配最适合的安装方式</span>
       </div>
 
       <div id="os-mismatch-banner" class="banner hidden"></div>
@@ -65,20 +67,20 @@
         {{range .Items}}
         <div class="variant-card" data-kind="{{.Release.Kind}}" data-token="{{.Release.Token}}">
           <div class="variant-head">
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              {{if .IsWeb}}<span class="badge badge-web">Web Preview</span>{{end}}
-              {{if .IsAndroid}}<span class="badge badge-android">Android APK</span>{{end}}
-              {{if .IsAdHoc}}<span class="badge badge-ios">iOS Ad-Hoc OTA</span>{{end}}
-              {{if .IsTF}}<span class="badge badge-tf">iOS TestFlight</span>{{end}}
-              {{if .IsTroll}}<span class="badge badge-troll">iOS TrollStore</span>{{end}}
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              {{if .IsWeb}}<span class="badge">Web Preview</span>{{end}}
+              {{if .IsAndroid}}<span class="badge">Android APK</span>{{end}}
+              {{if .IsAdHoc}}<span class="badge">iOS Ad-Hoc OTA</span>{{end}}
+              {{if .IsTF}}<span class="badge">iOS TestFlight</span>{{end}}
+              {{if .IsTroll}}<span class="badge">iOS TrollStore</span>{{end}}
               {{if .Release.Version}}
                 <span class="badge">v{{.Release.Version}}{{if .Release.BuildNumber}} ({{.Release.BuildNumber}}){{end}}</span>
               {{end}}
               {{if gt .Release.FileSize 0}}
-                <span style="font-size:12px;color:var(--muted);">{{formatBytes .Release.FileSize}}</span>
+                <span class="mono muted num">{{formatBytes .Release.FileSize}}</span>
               {{end}}
             </div>
-            <span class="badge hidden" data-role="rec-badge" style="background:var(--accent);color:#fff;border-color:var(--accent);">推荐本机</span>
+            <span class="badge badge-solid hidden" data-role="rec-badge">推荐本机</span>
           </div>
 
           <div class="variant-hint" data-role="hint">
@@ -158,7 +160,7 @@
       </details>
     </div>
 
-    <div class="footer">Powered by Droplane · 多端自动分流验收页</div>
+    <div class="footer">Droplane · 多端自动分流验收页</div>
   </div>
 
   <script>
@@ -251,7 +253,6 @@
         }
       }
 
-      // Mark clearly incompatible cards for the current OS so users never tap wrong links.
       cards.forEach(function(card) {
         var kind = card.getAttribute("data-kind");
         if (isIOS) {
@@ -267,7 +268,6 @@
         }
       });
 
-      // Pick the highest-priority compatible card(s) to promote into the top slot.
       var promoted = null;
       for (var i = 0; i < priority.length; i++) {
         for (var j = 0; j < cards.length; j++) {
@@ -284,7 +284,6 @@
         var badge = promoted.querySelector('[data-role="rec-badge"]');
         if (badge) badge.classList.remove("hidden");
         recSlot.appendChild(promoted);
-        // Demote remaining cards' primary buttons to secondary for clear visual hierarchy.
         var rest = list.querySelectorAll(".variant-card");
         if (rest.length === 0) {
           othersLabel.classList.add("hidden");
