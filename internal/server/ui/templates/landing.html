@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow, noarchive">
+  <title>{{.Release.AppName}} · Droplane</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="wrap">
+    <div class="brand-bar">
+      <span class="brand-mark"><span class="brand-dot"></span>Droplane</span>
+      <span>{{if .Release.ExpiresAt}}有效期至 {{formatTimePtr .Release.ExpiresAt}}{{else}}长期有效{{end}}</span>
+    </div>
+
+    <div id="inapp-banner" class="banner hidden">
+      检测到内置浏览器（微信 / 企微 / 钉钉 / QQ / 飞书）。请点击右上角 <strong>···</strong> 选择 <strong>在 Safari / 外部浏览器中打开</strong> 再安装。
+    </div>
+
+    <div class="card">
+      <div class="header">
+        {{if .URLs.IconURL}}
+          <img class="app-icon" src="{{.URLs.IconURL}}" alt="icon">
+        {{else}}
+          <div class="app-icon-placeholder">{{if .IsWeb}}W{{else if .IsAndroid}}A{{else}}i{{end}}</div>
+        {{end}}
+        <div style="min-width:0">
+          <h1 class="title">{{.Release.AppName}}</h1>
+          {{if .Release.BundleID}}
+            <p class="subtitle mono">{{.Release.BundleID}}</p>
+          {{else}}
+            <p class="subtitle">{{.Release.AppSlug}}</p>
+          {{end}}
+          <div class="badges">
+            {{if .IsWeb}}<span class="badge badge-web">Web Preview</span>{{end}}
+            {{if .IsAndroid}}<span class="badge badge-android">Android APK</span>{{end}}
+            {{if .IsAdHoc}}<span class="badge badge-ios">iOS Ad-Hoc OTA</span>{{end}}
+            {{if .IsTroll}}<span class="badge badge-troll">iOS TrollStore</span>{{end}}
+            {{if .IsTF}}<span class="badge badge-tf">iOS TestFlight</span>{{end}}
+            {{if .Release.Version}}
+              <span class="badge">v{{.Release.Version}}{{if .Release.BuildNumber}} ({{.Release.BuildNumber}}){{end}}</span>
+            {{else if .Release.BuildNumber}}
+              <span class="badge">Build {{.Release.BuildNumber}}</span>
+            {{end}}
+            {{if .Release.Channel}}
+              <span class="badge">{{.Release.Channel}}</span>
+            {{end}}
+          </div>
+        </div>
+      </div>
+
+      {{if .Release.Notes}}
+        <div class="notes">
+          <div class="notes-title">更新说明</div>
+          <div>{{.Release.Notes}}</div>
+        </div>
+      {{end}}
+
+      <div class="actions">
+        {{if .IsWeb}}
+          <a class="btn btn-primary" href="{{.InstallHref}}" target="_blank" rel="noopener noreferrer">打开 Web 在线预览</a>
+          <button class="btn btn-secondary" type="button" onclick="copyText('{{.URLs.WebPreviewURL}}', this)">复制预览链接</button>
+        {{else if .IsAndroid}}
+          <a class="btn btn-primary" href="{{.InstallHref}}">下载并安装 APK ({{formatBytes .Release.FileSize}})</a>
+        {{else if .IsAdHoc}}
+          <a class="btn btn-primary" href="{{.InstallHref}}">一键安装到 iPhone (OTA)</a>
+          <a class="btn btn-secondary" href="{{.URLs.DownloadURL}}">下载原始 IPA ({{formatBytes .Release.FileSize}})</a>
+        {{else if .IsTroll}}
+          <a class="btn btn-primary" href="{{.InstallHref}}">在 TrollStore 中一键安装</a>
+          <a class="btn btn-secondary" href="{{.URLs.DownloadURL}}">直接下载安装包（分享至 TrollStore 导入）</a>
+        {{else if .IsTF}}
+          <a class="btn btn-primary" href="{{.InstallHref}}" target="_blank" rel="noopener noreferrer">在 TestFlight 中打开安装</a>
+          <a class="btn btn-secondary" href="https://apps.apple.com/app/testflight/id899247664" target="_blank" rel="noopener noreferrer">尚未安装 TestFlight？前往 App Store 获取</a>
+        {{end}}
+      </div>
+
+      {{if .IsAdHoc}}
+        <details>
+          <summary>iOS Ad-Hoc 安装须知（首次安装必读）</summary>
+          <ol>
+            <li>请使用 iPhone 自带 <strong>Safari</strong> 浏览器打开本页并点击「一键安装」，点击后回到桌面查看安装进度。</li>
+            <li>iOS 16+ 设备需开启 <strong>设置 → 隐私与安全性 → 开发者模式</strong>（每台手机开启一次即可）。</li>
+            <li>仅限已登记到该签名描述文件的测试设备（当前包含 <strong>{{.Release.Meta.ProvisionedDeviceCount}}</strong> 台设备）。</li>
+          </ol>
+          {{if .Release.Meta.ProvisionedDeviceSuffixes}}
+            <div class="udid-list">
+              {{range .Release.Meta.ProvisionedDeviceSuffixes}}<span class="udid-chip">{{.}}</span>{{end}}
+            </div>
+          {{end}}
+        </details>
+      {{end}}
+
+      {{if .IsTroll}}
+        <details>
+          <summary>TrollStore 安装说明</summary>
+          <ol>
+            <li>需在已安装 TrollStore 的设备上，于 <strong>TrollStore → Settings</strong> 中开启 <strong>URL Scheme Enabled</strong>。</li>
+            <li>请使用 <strong>Safari</strong> 点击上方「在 TrollStore 中一键安装」按钮；如未唤起，可点击备用按钮下载后在「文件 / 共享」中选择 TrollStore 导入。</li>
+          </ol>
+        </details>
+      {{end}}
+
+      <div class="qr-box">
+        <div class="qr-frame">{{.QRSVG}}</div>
+        <div class="qr-caption">
+          {{if .IsWeb}}手机扫码在移动端验收预览{{else}}使用手机相机扫码直达本验收页{{end}}
+        </div>
+      </div>
+
+      <div class="meta-grid">
+        <div class="meta-item">
+          <div class="meta-label">发布时间</div>
+          <div class="meta-val">{{formatTime .Release.CreatedAt}}</div>
+        </div>
+        {{if gt .Release.FileSize 0}}
+        <div class="meta-item">
+          <div class="meta-label">产物体积</div>
+          <div class="meta-val">{{formatBytes .Release.FileSize}}</div>
+        </div>
+        {{end}}
+        {{if .Release.Meta.SignType}}
+        <div class="meta-item">
+          <div class="meta-label">签名类型</div>
+          <div class="meta-val">{{.Release.Meta.SignType}}</div>
+        </div>
+        {{end}}
+        {{if .Release.Meta.MinOSVersion}}
+        <div class="meta-item">
+          <div class="meta-label">{{if .IsAndroid}}最低 Android SDK{{else}}最低 iOS 版本{{end}}</div>
+          <div class="meta-val">{{.Release.Meta.MinOSVersion}}</div>
+        </div>
+        {{end}}
+        {{if .Release.Meta.TeamName}}
+        <div class="meta-item">
+          <div class="meta-label">签名团队</div>
+          <div class="meta-val">{{.Release.Meta.TeamName}}</div>
+        </div>
+        {{end}}
+        {{if .Release.Meta.ProvisionExpiresAt}}
+        <div class="meta-item">
+          <div class="meta-label">描述文件到期</div>
+          <div class="meta-val">{{formatTimePtr .Release.Meta.ProvisionExpiresAt}}</div>
+        </div>
+        {{end}}
+        {{if .IsWeb}}
+        <div class="meta-item">
+          <div class="meta-label">静态文件数</div>
+          <div class="meta-val">{{.Release.Meta.WebFileCount}} 个{{if .Release.Meta.SPAFallback}} · SPA{{end}}</div>
+        </div>
+        {{end}}
+        {{if .Release.Branch}}
+        <div class="meta-item">
+          <div class="meta-label">Git 分支 / 提交</div>
+          <div class="meta-val mono">{{.Release.Branch}}{{if .Release.CommitSHA}} @ {{shortSHA .Release.CommitSHA}}{{end}}</div>
+        </div>
+        {{end}}
+        {{if .Release.SHA256}}
+        <div class="meta-item" style="grid-column: 1 / -1;">
+          <div class="meta-label">SHA-256</div>
+          <div class="meta-val mono">{{.Release.SHA256}}</div>
+        </div>
+        {{end}}
+      </div>
+    </div>
+
+    <div class="footer">Powered by Droplane · 仅限持链接验收</div>
+  </div>
+
+  <script>
+    (function() {
+      var ua = navigator.userAgent || "";
+      if (/MicroMessenger|wxwork|DingTalk|Lark|QQ\//i.test(ua)) {
+        var el = document.getElementById("inapp-banner");
+        if (el) el.classList.remove("hidden");
+      }
+    })();
+    function copyText(text, btn) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function() {
+          var orig = btn.textContent;
+          btn.textContent = "已复制链接";
+          setTimeout(function() { btn.textContent = orig; }, 1600);
+        });
+      }
+    }
+  </script>
+</body>
+</html>

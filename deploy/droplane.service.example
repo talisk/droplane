@@ -1,0 +1,29 @@
+[Unit]
+Description=Droplane Artifact Acceptance Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=droplane
+Group=droplane
+EnvironmentFile=/etc/droplane/env
+ExecStart=/usr/local/bin/droplane serve
+Restart=on-failure
+RestartSec=3s
+
+# Resource limits (safe for 1-2 GiB VPS without swap)
+MemoryHigh=256M
+MemoryMax=512M
+TasksMax=64
+
+# Filesystem & privilege hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/droplane
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

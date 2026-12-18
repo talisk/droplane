@@ -1,0 +1,23 @@
+services:
+  droplane:
+    build: .
+    container_name: droplane
+    restart: unless-stopped
+    environment:
+      DROPLANE_LISTEN: "0.0.0.0:8090"
+      DROPLANE_BASE_URL: "${DROPLANE_BASE_URL:-https://drop.example.com}"
+      DROPLANE_PREVIEW_DOMAIN: "${DROPLANE_PREVIEW_DOMAIN:-p.example.com}"
+      DROPLANE_ADMIN_TOKEN: "${DROPLANE_ADMIN_TOKEN:?set DROPLANE_ADMIN_TOKEN in .env}"
+      DROPLANE_UPLOAD_TOKENS: "${DROPLANE_UPLOAD_TOKENS:-}"
+      DROPLANE_DEFAULT_TTL: "${DROPLANE_DEFAULT_TTL:-7d}"
+      DROPLANE_MAX_STORAGE_GB: "${DROPLANE_MAX_STORAGE_GB:-15}"
+      DROPLANE_MAX_RELEASES_PER_APP: "${DROPLANE_MAX_RELEASES_PER_APP:-20}"
+      DROPLANE_WEBHOOK_URL: "${DROPLANE_WEBHOOK_URL:-}"
+      DROPLANE_BARK_URL: "${DROPLANE_BARK_URL:-}"
+    volumes:
+      - droplane_data:/data
+    ports:
+      - "127.0.0.1:8090:8090"
+
+volumes:
+  droplane_data:

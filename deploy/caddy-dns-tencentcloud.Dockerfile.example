@@ -1,0 +1,11 @@
+# Optional Caddy image with Tencent Cloud / DNSPod DNS-01 support for wildcard HTTPS certs.
+# Swap the --with module for cloudflare, route53, alidns, etc. if using another DNS provider.
+
+ARG CADDY_VERSION=2.11.4
+FROM caddy:${CADDY_VERSION}-builder-alpine AS builder
+ARG CADDY_VERSION
+RUN xcaddy build v${CADDY_VERSION} \
+      --with github.com/caddy-dns/tencentcloud@v0.4.3
+
+FROM caddy:${CADDY_VERSION}-alpine
+COPY --from=builder /usr/bin/caddy /usr/bin/caddy

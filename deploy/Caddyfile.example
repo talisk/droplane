@@ -1,0 +1,27 @@
+# Example Caddyfile for Droplane (primary acceptance host + wildcard Web preview domain)
+# Replace drop.example.com and *.p.example.com with your own domain.
+# Wildcard TLS requires a DNS-01 ACME provider (e.g. cloudflare, tencentcloud, route53).
+
+drop.example.com {
+    encode zstd gzip
+
+    # Optional defense-in-depth: restrict /admin to your VPN/Tailnet CIDR.
+    # @admin_denied {
+    #     path /admin /admin/*
+    #     not remote_ip 100.64.0.0/10
+    # }
+    # respond @admin_denied 404
+
+    reverse_proxy 127.0.0.1:8090 {
+        flush_interval -1
+    }
+}
+
+*.p.example.com {
+    # Configure DNS-01 provider for wildcard HTTPS certificates, e.g.:
+    # tls {
+    #     dns <your-dns-provider> ...
+    # }
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:8090
+}

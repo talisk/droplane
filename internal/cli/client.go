@@ -1,0 +1,277 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/talisk/droplane/internal/model"
+)
+
+// Client communicates with a remote Droplane server over HTTP(S).
+type Client struct {
+	BaseURL string
+	Token   string
+	HTTP    *http.Client
+}
+
+// NewClient constructs a Droplane API client.
+func NewClient(baseURL, token string) *Client {
+	return &Client{
+		BaseURL: baseURL,
+		Token:   token,
+		HTTP: &http.Client{
+			Timeout: 15 * time.Minute, // allow large IPA/APK uploads over WAN
+		},
+	}
+}
+
+// UploadParams holds metadata and optional file path for publishing a release.
+type UploadParams struct {
+	App         string
+	AppName     string
+	Kind        model.Kind
+	Version     string
+	BuildNumber string
+	BundleID    string
+	Channel     string
+	Notes       string
+	CommitSHA   string
+	Branch      string
+	TTL         string
+	ExternalURL string
+	TFStatus    string
+	SPAFallback *bool
+	Resign      bool
+	FilePath    string
+}
+
+// CreateRelease streams the artifact and metadata to POST /api/v1/releases.
+func (c *Client) CreateRelease(ctx context.Context, p UploadParams) (*model.ReleaseResponse, error) {
+	if p.Kind == model.KindIOSTestFlight && p.FilePath == "" {
+		payload := map[string]any{
+			"app":          p.App,
+			"app_name":     p.AppName,
+			"kind":         p.Kind,
+			"version":      p.Version,
+			"build_number": p.BuildNumber,
+			"bundle_id":    p.BundleID,
+			"channel":      p.Channel,
+			"notes":        p.Notes,
+			"commit_sha":   p.CommitSHA,
+			"branch":       p.Branch,
+			"ttl":          p.TTL,
+			"external_url": p.ExternalURL,
+			"tf_status":    p.TFStatus,
+		}
+		raw, _ := json.Marshal(payload)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/api/v1/releases", bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+c.Token)
+		return c.doReleaseRequest(req)
+	}
+
+	// Stream multipart upload via io.Pipe so large files never sit in RAM.
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+
+	go func() {
+		writeField := func(k, v string) error {
+			if v == "" {
+				return nil
+			}
+			return mw.WriteField(k, v)
+		}
+		fields := map[string]string{
+			"app":          p.App,
+			"app_name":     p.AppName,
+			"kind":         string(p.Kind),
+			"version":      p.Version,
+			"build_number": p.BuildNumber,
+			"bundle_id":    p.BundleID,
+			"channel":      p.Channel,
+			"notes":        p.Notes,
+			"commit_sha":   p.CommitSHA,
+			"branch":       p.Branch,
+			"ttl":          p.TTL,
+			"external_url": p.ExternalURL,
+			"tf_status":    p.TFStatus,
+		}
+		if p.SPAFallback != nil && !*p.SPAFallback {
+			fields["spa_fallback"] = "false"
+		}
+		if p.Resign {
+			fields["resign"] = "true"
+		}
+		for k, v := range fields {
+			if err := writeField(k, v); err != nil {
+				_ = pw.CloseWithError(err)
+				return
+			}
+		}
+		if p.FilePath != "" {
+			f, err := os.Open(p.FilePath)
+			if err != nil {
+				_ = pw.CloseWithError(err)
+				return
+			}
+			part, err := mw.CreateFormFile("file", filepath.Base(p.FilePath))
+			if err != nil {
+				_ = f.Close()
+				_ = pw.CloseWithError(err)
+				return
+			}
+			_, copyErr := io.Copy(part, f)
+			_ = f.Close()
+			if copyErr != nil {
+				_ = pw.CloseWithError(copyErr)
+				return
+			}
+		}
+		_ = pw.CloseWithError(mw.Close())
+	}()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/api/v1/releases", pr)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	return c.doReleaseRequest(req)
+}
+
+func (c *Client) doReleaseRequest(req *http.Request) (*model.ReleaseResponse, error) {
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var apiErr struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(body, &apiErr)
+		if apiErr.Error != "" {
+			return nil, fmt.Errorf("server returned HTTP %d: %s", resp.StatusCode, apiErr.Error)
+		}
+		return nil, fmt.Errorf("server returned HTTP %d: %s", resp.StatusCode, string(body))
+	}
+	var out model.ReleaseResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("decode release response: %w", err)
+	}
+	return &out, nil
+}
+
+// ListReleases fetches recent releases via GET /api/v1/releases.
+func (c *Client) ListReleases(ctx context.Context, app, kind string, includeClosed bool, limit int) ([]model.ReleaseResponse, error) {
+	q := url.Values{}
+	if app != "" {
+		q.Set("app", app)
+	}
+	if kind != "" {
+		q.Set("kind", kind)
+	}
+	if includeClosed {
+		q.Set("include_closed", "1")
+	}
+	if limit > 0 {
+		q.Set("limit", fmt.Sprintf("%d", limit))
+	}
+	endpoint := c.BaseURL + "/api/v1/releases"
+	if encoded := q.Encode(); encoded != "" {
+		endpoint += "?" + encoded
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("list releases HTTP %d: %s", resp.StatusCode, string(body))
+	}
+	var payload struct {
+		Releases []model.ReleaseResponse `json:"releases"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, err
+	}
+	return payload.Releases, nil
+}
+
+// RevokeRelease revokes a release token via DELETE /api/v1/releases/{token}.
+func (c *Client) RevokeRelease(ctx context.Context, token string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.BaseURL+"/api/v1/releases/"+url.PathEscape(token), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return fmt.Errorf("revoke HTTP %d: %s", resp.StatusCode, string(body))
+	}
+	return nil
+}
+
+// Health checks GET /healthz.
+func (c *Client) Health(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/healthz", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("healthz returned HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// Stats queries GET /api/v1/stats.
+func (c *Client) Stats(ctx context.Context) (map[string]any, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/api/v1/stats", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("stats HTTP %d: %s", resp.StatusCode, string(body))
+	}
+	var out map[string]any
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}

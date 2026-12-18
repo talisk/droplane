@@ -1,0 +1,78 @@
+<img src="assets/icon.svg" width="64" height="64" alt="Droplane">
+
+# Droplane
+
+[English README](README.md)
+
+**Droplane** 是一个 **MIT 开源协议、单二进制自托管** 的多端产物验收平台，配套 **本机统一 CLI** 与 **全局 Agent Skill**。本机任意项目构建出 **Web / Android / iOS（Ad-Hoc、TrollStore、TestFlight 三模式）** 产物后，一条命令或一句对话即可完成自动签名、公网部署，并生成不可猜测的公网验收链接与二维码，支持 TTL 自动过期清理。
+
+核心服务端采用 **Go + 纯 Go SQLite（无 CGO）+ 内嵌前端**，常驻内存仅约 **20–40 MiB**，可在 1–2 GiB 无 Swap 的轻量 VPS 上稳定运行。
+
+---
+
+## 支持的五种产物模式
+
+| 模式 | 本地输入 | 自动处理 / 签名 | 公网验收体验 |
+| --- | --- | --- | --- |
+| **Web 预览** (`web`) | `dist/` 等构建目录或 `.zip` | CLI 自动打包（过滤 `.env*`、`.git`、`node_modules`），服务端防 Zip Slip / 软链 / 压缩炸弹安全解压，支持 SPA 回退 | 独立通配符子域名 `https://<token>.p.example.com/`（原生兼容 Vite/Next/Vue/React 绝对路径且与主域同源隔离），另支持 `/w/<token>/` 路径兜底 |
+| **Android APK** (`android`) | `.apk` | 解析 `AndroidManifest.xml`（包名、版本号、SDK 要求、图标）并校验 v1/v2/v3 签名 | 验收页 + 二维码 + APK 直链下载 + 微信/企微/钉钉/飞书内置浏览器跳转提示 |
+| **iOS Ad-Hoc** (`ios-adhoc`) | `.xcarchive` / `.ipa` / `.app` | macOS 原生自动签名（`xcodebuild`/`codesign`），也支持服务端按需 `zsign`（MIT）重签；自动解析 `Info.plist` 与 `embedded.mobileprovision` | 一键 `itms-services://` OTA 安装、动态 `manifest.plist`、已授权测试机数量与脱敏 UDID 末四位、iOS 16+ 开发者模式引导 |
+| **iOS TrollStore** (`ios-trollstore`) | `.xcarchive` / `.ipa` / `.tipa` / `.app` | 自动剥离会过期的 `embedded.mobileprovision`，保留 Entitlements 并执行 Ad-Hoc 伪签（`codesign -s -` / `ldid`），打包 `.tipa` | 主按钮 `apple-magnifier://install?url=...` 一键唤起 TrollStore 安装 + 备用直接下载 `.tipa` 手动导入 |
+| **iOS TestFlight** (`ios-testflight`) | `.xcarchive` / `.ipa` / 仅元数据 | 通过 App Store Connect API（`.p8` 密钥，免密码与 2FA）调 `xcrun altool` 自动上传，并在平台登记统一验收卡 | 统一验收页与二维码，一键跳转 TestFlight 安装，与 Web/Android/Ad-Hoc/TrollStore 共用发布记录与通知 |
+
+---
+
+## 安全边界与生命周期治理
+
+- **高熵不可猜测短链**：每个发布生成 130-bit 加密随机小写 base32 token（天然兼容 URL 与大小写不敏感的 DNS 子域名）。
+- **零公网枚举面**：根路径 `/` 与未知路径直接 `404`；全部公网页面注入 `X-Robots-Tag: noindex, nofollow, noarchive` 与 `Referrer-Policy: no-referrer`。
+- **同源隔离**：Web 静态预览运行在独立通配符子域 `*.<preview-domain>`，与平台主域 `/admin` 会话和 API 完全隔离。
+- **权限分离**：`DROPLANE_ADMIN_TOKEN` 用于管理台、列表与撤销；可另配只写 `DROPLANE_UPLOAD_TOKENS` 供 CI 或项目上传。
+- **自动过期与磁盘配额**：支持 `--ttl 24h/7d/30d/never`、单项目保留上限、全局磁盘配额与定时 GC；`droplane revoke <token>` 秒级下线返回 `410 Gone` 并删除底层文件。
+- **推送通知**：支持通用 JSON Webhook 与 **Bark** 推送。
+
+---
+
+## 快速开始
+
+### 1. 本机安装 CLI 与全局 Agent Skill
+```bash
+make install         # 安装到 ~/.local/bin/droplane
+make install-skill   # 安装全局 SKILL.md（自动关联 ~/.agents / ~/.claude / ~/.codex）
+droplane init        # 生成私有配置 ~/.config/droplane/config.toml (0600)
+droplane doctor      # 自检本机 Xcode/codesign/altool 工具链与服务端连通性
+```
+
+### 2. 启动服务端（单二进制或 Docker）
+```bash
+DROPLANE_ADMIN_TOKEN="$(openssl rand -hex 24)" \
+DROPLANE_BASE_URL="https://drop.example.com" \
+DROPLANE_PREVIEW_DOMAIN="p.example.com" \
+droplane serve
+```
+生产部署模板见 [deploy/droplane.service.example](deploy/droplane.service.example)、[deploy/Caddyfile.example](deploy/Caddyfile.example) 与 [docker-compose.yml](docker-compose.yml)。
+
+### 3. 任意项目一键发布
+```bash
+# Web 静态预览
+droplane publish web ./dist --app my-web --ttl 7d --notes "新版首页"
+
+# Android APK
+droplane publish android ./app-release.apk --app my-app --ttl 7d
+
+# iOS Ad-Hoc 固定测试机 OTA
+droplane publish ios ./build/App.xcarchive --mode adhoc --app my-app
+
+# iOS TrollStore 巨魔永久安装
+droplane publish ios ./build/App.xcarchive --mode trollstore --app my-app
+
+# iOS TestFlight 上传并生成统一验收卡
+droplane publish ios ./build/App.xcarchive --mode testflight \
+  --tf-url https://testflight.apple.com/join/XXXXXXXX --app my-app
+```
+
+---
+
+## 协议
+
+本项目基于 **MIT License** 开源，详见 [LICENSE](LICENSE)。

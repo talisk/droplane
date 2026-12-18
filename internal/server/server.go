@@ -1,0 +1,329 @@
+package server
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"html/template"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/talisk/droplane/internal/model"
+	"github.com/talisk/droplane/internal/notify"
+	"github.com/talisk/droplane/internal/server/ui"
+	"github.com/talisk/droplane/internal/store"
+)
+
+// Server serves the Droplane acceptance hub, public preview routes, REST API, and Admin UI.
+type Server struct {
+	cfg      Config
+	store    *store.Store
+	notifier *notify.Client
+	mux      *http.ServeMux
+	tmpl     *template.Template
+	now      func() time.Time
+	stopGC   chan struct{}
+}
+
+// New initializes storage, templates, routes, and background GC support.
+func New(cfg Config) (*Server, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	for _, sub := range []string{"", "artifacts", "tmp"} {
+		if err := os.MkdirAll(filepath.Join(cfg.DataDir, sub), 0o750); err != nil {
+			return nil, fmt.Errorf("prepare data dir: %w", err)
+		}
+	}
+
+	st, err := store.Open(filepath.Join(cfg.DataDir, "droplane.db"))
+	if err != nil {
+		return nil, err
+	}
+
+	funcMap := template.FuncMap{
+		"formatBytes": formatBytes,
+		"formatTime": func(t time.Time) string {
+			return t.UTC().Format("2006-01-02 15:04 UTC")
+		},
+		"formatTimePtr": func(t *time.Time) string {
+			if t == nil {
+				return "永不过期"
+			}
+			return t.UTC().Format("2006-01-02 15:04 UTC")
+		},
+		"join": strings.Join,
+		"shortSHA": func(s string) string {
+			if len(s) > 12 {
+				return s[:12]
+			}
+			return s
+		},
+	}
+
+	tmpl, err := template.New("droplane").Funcs(funcMap).ParseFS(ui.FS, "templates/*.html")
+	if err != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("parse embedded templates: %w", err)
+	}
+
+	s := &Server{
+		cfg:   cfg,
+		store: st,
+		notifier: &notify.Client{
+			WebhookURL: cfg.WebhookURL,
+			BarkURL:    cfg.BarkURL,
+		},
+		mux:    http.NewServeMux(),
+		tmpl:   tmpl,
+		now:    func() time.Time { return time.Now().UTC() },
+		stopGC: make(chan struct{}),
+	}
+	s.registerRoutes()
+	return s, nil
+}
+
+// Close stops background workers and closes SQLite cleanly.
+func (s *Server) Close() error {
+	select {
+	case <-s.stopGC:
+	default:
+		close(s.stopGC)
+	}
+	return s.store.Close()
+}
+
+// StartGC launches the periodic garbage collector for expired/revoked artifacts.
+func (s *Server) StartGC() {
+	if s.cfg.GCInterval <= 0 {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(s.cfg.GCInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				purged, reclaimed, err := s.RunGC(ctx)
+				cancel()
+				if err != nil {
+					log.Printf("droplane gc error: %v", err)
+				} else if purged > 0 {
+					log.Printf("droplane gc purged %d artifacts (%s reclaimed)", purged, formatBytes(reclaimed))
+				}
+			case <-s.stopGC:
+				return
+			}
+		}
+	}()
+}
+
+// RunGC removes files belonging to expired or revoked releases and cleans orphan directories.
+func (s *Server) RunGC(ctx context.Context) (purged int, reclaimed int64, err error) {
+	tokens, err := s.store.ListPurgeCandidates(ctx, s.now())
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, token := range tokens {
+		dir := s.artifactDir(token)
+		if sz := dirSize(dir); sz > 0 {
+			if rmErr := os.RemoveAll(dir); rmErr == nil {
+				purged++
+				reclaimed += sz
+			}
+		}
+	}
+
+	// Clean any orphan folders in artifacts/ that do not exist in SQLite.
+	entries, err := os.ReadDir(filepath.Join(s.cfg.DataDir, "artifacts"))
+	if err == nil {
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			if _, err := s.store.Get(ctx, e.Name()); err == store.ErrNotFound {
+				dir := filepath.Join(s.cfg.DataDir, "artifacts", e.Name())
+				sz := dirSize(dir)
+				if rmErr := os.RemoveAll(dir); rmErr == nil {
+					purged++
+					reclaimed += sz
+				}
+			}
+		}
+	}
+	return purged, reclaimed, nil
+}
+
+func (s *Server) registerRoutes() {
+	// Static assets for embedded UI.
+	s.mux.Handle("GET /static/", http.FileServer(http.FS(ui.FS)))
+
+	// Minimal health check (no internal details).
+	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+
+	// Public unguessable artifact routes.
+	s.mux.HandleFunc("GET /r/{token}", s.handleLanding)
+	s.mux.HandleFunc("GET /d/{token}/{filename}", s.handleDownload)
+	s.mux.HandleFunc("HEAD /d/{token}/{filename}", s.handleDownload)
+	s.mux.HandleFunc("GET /m/{token}/manifest.plist", s.handleManifest)
+	s.mux.HandleFunc("GET /q/{tokenAndExt}", s.handleQR)
+	s.mux.HandleFunc("GET /i/{token}", s.handleIcon)
+	s.mux.HandleFunc("GET /w/{token}", s.handleWebPathRedirect)
+	s.mux.HandleFunc("GET /w/{token}/{rest...}", s.handleWebPath)
+	s.mux.HandleFunc("HEAD /w/{token}/{rest...}", s.handleWebPath)
+
+	// Authenticated REST API v1.
+	s.mux.HandleFunc("POST /api/v1/releases", s.handleAPICreateRelease)
+	s.mux.HandleFunc("GET /api/v1/releases", s.handleAPIListReleases)
+	s.mux.HandleFunc("GET /api/v1/releases/{token}", s.handleAPIGetRelease)
+	s.mux.HandleFunc("DELETE /api/v1/releases/{token}", s.handleAPIDeleteRelease)
+	s.mux.HandleFunc("GET /api/v1/stats", s.handleAPIStats)
+	s.mux.HandleFunc("POST /api/v1/gc", s.handleAPIGC)
+
+	// Private Admin UI.
+	s.mux.HandleFunc("GET /admin", s.handleAdminIndex)
+	s.mux.HandleFunc("GET /admin/", s.handleAdminIndex)
+	s.mux.HandleFunc("POST /admin/login", s.handleAdminLogin)
+	s.mux.HandleFunc("POST /admin/logout", s.handleAdminLogout)
+	s.mux.HandleFunc("POST /admin/revoke/{token}", s.handleAdminRevoke)
+	s.mux.HandleFunc("POST /admin/gc", s.handleAdminGC)
+
+	// Default catch-all returns 404 so root & unknown paths never enumerate releases.
+	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+}
+
+// ServeHTTP intercepts wildcard web preview subdomains before delegating to main routes.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if token, ok := s.extractPreviewSubdomain(r.Host); ok {
+		s.serveWebPreview(w, r, token, r.URL.Path)
+		return
+	}
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) extractPreviewSubdomain(hostHeader string) (string, bool) {
+	pd := strings.ToLower(strings.TrimSpace(s.cfg.PreviewDomain))
+	if pd == "" {
+		return "", false
+	}
+	host := hostHeader
+	if h, _, err := net.SplitHostPort(hostHeader); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	suffix := "." + pd
+	if !strings.HasSuffix(host, suffix) {
+		return "", false
+	}
+	sub := strings.TrimSuffix(host, suffix)
+	// Reject nested subdomains like a.b.<preview-domain>.
+	if strings.Contains(sub, ".") {
+		return "", false
+	}
+	return model.NormalizeToken(sub)
+}
+
+func (s *Server) artifactDir(token string) string {
+	return filepath.Join(s.cfg.DataDir, "artifacts", token)
+}
+
+func (s *Server) isAdminToken(candidate string) bool {
+	if candidate == "" || s.cfg.AdminToken == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(candidate), []byte(s.cfg.AdminToken)) == 1
+}
+
+func (s *Server) isUploadToken(candidate string) bool {
+	if s.isAdminToken(candidate) {
+		return true
+	}
+	for _, t := range s.cfg.UploadTokens {
+		if t != "" && subtle.ConstantTimeCompare([]byte(candidate), []byte(t)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func extractBearer(r *http.Request) string {
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	if tok := strings.TrimSpace(r.Header.Get("X-Droplane-Token")); tok != "" {
+		return tok
+	}
+	return ""
+}
+
+func (s *Server) adminSessionCookieValue() string {
+	mac := hmac.New(sha256.New, []byte(s.cfg.AdminToken))
+	mac.Write([]byte("droplane-admin-session-v1"))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Server) isAdminSession(r *http.Request) bool {
+	c, err := r.Cookie("droplane_admin")
+	if err != nil {
+		return false
+	}
+	expected := s.adminSessionCookieValue()
+	return subtle.ConstantTimeCompare([]byte(c.Value), []byte(expected)) == 1
+}
+
+func (s *Server) buildResponse(r *model.Release) model.ReleaseResponse {
+	return model.ReleaseResponse{
+		Release: *r,
+		URLs:    model.BuildURLs(r, s.cfg.BaseURL, s.cfg.PreviewDomain),
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeAPIError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func dirSize(root string) int64 {
+	var total int64
+	_ = filepath.Walk(root, func(_ string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+func formatBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for v := n / unit; v >= unit; v /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}

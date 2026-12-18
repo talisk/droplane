@@ -1,0 +1,35 @@
+# Binaries and build outputs
+/bin/
+/dist/
+/droplane
+/droplane-*
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Runtime data & local state
+/data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+*.p12
+*.p8
+*.mobileprovision
+*.pem
+*.key
+*.crt
+config.local.toml
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

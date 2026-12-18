@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow, noarchive">
+  <title>Droplane Admin</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  {{if not .Authenticated}}
+  <div class="wrap" style="padding-top: 72px;">
+    <div class="card">
+      <div class="brand-mark" style="font-size:18px; margin-bottom:14px;">
+        <span class="brand-dot"></span>Droplane 管理台
+      </div>
+      {{if .Error}}
+        <div class="banner">认证失败：{{.Error}}</div>
+      {{end}}
+      <form method="post" action="/admin/login" class="actions">
+        <input type="password" name="token" placeholder="输入 DROPLANE_ADMIN_TOKEN" required autofocus>
+        <button type="submit" class="btn btn-primary">登录管理台</button>
+      </form>
+    </div>
+  </div>
+  {{else}}
+  <div class="wrap-wide">
+    <div class="brand-bar">
+      <span class="brand-mark" style="font-size:18px;"><span class="brand-dot"></span>Droplane 管理台</span>
+      <div class="row-actions">
+        <form method="post" action="/admin/gc" style="margin:0">
+          <button type="submit" class="btn btn-secondary btn-sm">立即清理过期文件</button>
+        </form>
+        <form method="post" action="/admin/logout" style="margin:0">
+          <button type="submit" class="btn btn-secondary btn-sm">退出</button>
+        </form>
+      </div>
+    </div>
+
+    {{if .Notice}}
+      <div class="banner">操作结果：{{.Notice}}</div>
+    {{end}}
+
+    <div class="stats-grid">
+      <div class="stat-card">
+        <div class="meta-label">有效发布</div>
+        <div class="stat-num">{{.Stats.ActiveReleases}} <span style="font-size:13px;color:var(--muted);font-weight:500;">/ {{.Stats.TotalReleases}}</span></div>
+      </div>
+      <div class="stat-card">
+        <div class="meta-label">已登记项目</div>
+        <div class="stat-num">{{.Stats.TotalApps}}</div>
+      </div>
+      <div class="stat-card">
+        <div class="meta-label">累计下载 / 扫码</div>
+        <div class="stat-num">{{.Stats.TotalDownloads}}</div>
+      </div>
+      <div class="stat-card">
+        <div class="meta-label">磁盘占用{{if gt .MaxStorageBytes 0}} / {{formatBytes .MaxStorageBytes}}{{end}}</div>
+        <div class="stat-num">{{formatBytes .Stats.TotalBytes}}</div>
+        {{if gt .MaxStorageBytes 0}}
+          <div class="progress"><span style="width: {{printf "%.1f" .UsagePct}}%;"></span></div>
+        {{end}}
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="toolbar">
+        <form method="get" action="/admin">
+          <input type="text" name="app" value="{{.AppFilter}}" placeholder="按项目 slug 筛选">
+          <select name="kind">
+            <option value="">全部平台</option>
+            <option value="web" {{if eq .KindFilter "web"}}selected{{end}}>Web Preview</option>
+            <option value="android" {{if eq .KindFilter "android"}}selected{{end}}>Android APK</option>
+            <option value="ios-adhoc" {{if eq .KindFilter "ios-adhoc"}}selected{{end}}>iOS Ad-Hoc</option>
+            <option value="ios-trollstore" {{if eq .KindFilter "ios-trollstore"}}selected{{end}}>iOS TrollStore</option>
+            <option value="ios-testflight" {{if eq .KindFilter "ios-testflight"}}selected{{end}}>iOS TestFlight</option>
+          </select>
+          <label style="font-size:13px;color:var(--muted);display:inline-flex;align-items:center;gap:4px;">
+            <input type="checkbox" name="all" value="1" {{if .IncludeClosed}}checked{{end}}>含已过期/撤销
+          </label>
+          <button type="submit" class="btn btn-secondary btn-sm">筛选</button>
+        </form>
+        <div style="font-size:12px;color:var(--muted);">
+          {{if .PreviewDomain}}Web 预览通配域：<span class="mono">*.{{.PreviewDomain}}</span>{{else}}Web 预览：路径模式 <span class="mono">/w/&lt;token&gt;/</span>{{end}}
+          {{if .ZSignEnabled}} · 服务端 zsign 已启用{{end}}
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>项目 / 应用</th>
+              <th>平台</th>
+              <th>版本</th>
+              <th>体积</th>
+              <th>发布 / 有效期</th>
+              <th>下载</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{if not .Releases}}
+              <tr><td colspan="7" style="text-align:center;color:var(--muted);padding:28px;">暂无发布记录，可使用本机 <code>droplane publish</code> 推送产物。</td></tr>
+            {{end}}
+            {{range .Releases}}
+            <tr>
+              <td>
+                <div><strong>{{.AppName}}</strong></div>
+                <div class="mono" style="color:var(--muted);">{{.AppSlug}}{{if .BundleID}} · {{.BundleID}}{{end}}</div>
+              </td>
+              <td><span class="badge">{{.Kind.Label}}</span></td>
+              <td>
+                {{if .Version}}v{{.Version}}{{end}}{{if .BuildNumber}} ({{.BuildNumber}}){{end}}
+                {{if .RevokedAt}}<div><span class="badge badge-danger">已撤销</span></div>{{end}}
+              </td>
+              <td>{{if gt .FileSize 0}}{{formatBytes .FileSize}}{{else}}-{{end}}</td>
+              <td>
+                <div>{{formatTime .CreatedAt}}</div>
+                <div style="color:var(--muted);font-size:12px;">至 {{formatTimePtr .ExpiresAt}}</div>
+              </td>
+              <td>{{.DownloadCount}}</td>
+              <td>
+                <div class="row-actions">
+                  <a href="{{.URLs.LandingURL}}" target="_blank" rel="noopener">验收页</a>
+                  {{if .URLs.WebPreviewURL}}<a href="{{.URLs.WebPreviewURL}}" target="_blank" rel="noopener">预览</a>{{end}}
+                  <a href="{{.URLs.QRPNGURL}}" target="_blank" rel="noopener">二维码</a>
+                  {{if not .RevokedAt}}
+                  <form method="post" action="/admin/revoke/{{.Token}}" style="margin:0" onsubmit="return confirm('确认撤销该发布并删除底层文件？');">
+                    <button type="submit" class="btn btn-danger btn-sm">撤销</button>
+                  </form>
+                  {{end}}
+                </div>
+              </td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+  {{end}}
+</body>
+</html>
