@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -35,7 +36,7 @@ func DefaultConfig() Config {
 	cfg := Config{
 		ListenAddr:        envOr("DROPLANE_LISTEN", "127.0.0.1:8090"),
 		BaseURL:           strings.TrimRight(envOr("DROPLANE_BASE_URL", "http://127.0.0.1:8090"), "/"),
-		PreviewDomain:     strings.TrimPrefix(strings.TrimSpace(os.Getenv("DROPLANE_PREVIEW_DOMAIN")), "*."),
+		PreviewDomain:     normalizePreviewDomain(os.Getenv("DROPLANE_PREVIEW_DOMAIN")),
 		DataDir:           envOr("DROPLANE_DATA_DIR", "./data"),
 		AdminToken:        strings.TrimSpace(os.Getenv("DROPLANE_ADMIN_TOKEN")),
 		UploadTokens:      splitCSV(os.Getenv("DROPLANE_UPLOAD_TOKENS")),
@@ -69,7 +70,25 @@ func (c Config) Validate() error {
 	if c.DataDir == "" {
 		return fmt.Errorf("DROPLANE_DATA_DIR is required")
 	}
+	if pd := normalizePreviewDomain(c.PreviewDomain); pd != "" {
+		if strings.ContainsAny(pd, "/: \t\r\n") {
+			return fmt.Errorf("DROPLANE_PREVIEW_DOMAIN must be a bare DNS domain without scheme or port: %q", c.PreviewDomain)
+		}
+		if parsed, err := url.Parse(c.BaseURL); err == nil {
+			baseHost := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+			if baseHost != "" && (baseHost == pd || strings.HasSuffix(baseHost, "."+pd)) {
+				return fmt.Errorf("DROPLANE_PREVIEW_DOMAIN (%q) must not overlap DROPLANE_BASE_URL host (%q)", pd, baseHost)
+			}
+		}
+	}
 	return nil
+}
+
+func normalizePreviewDomain(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "*.")
+	s = strings.TrimSuffix(s, ".")
+	return s
 }
 
 func envOr(key, fallback string) string {

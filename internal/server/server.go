@@ -36,6 +36,8 @@ type Server struct {
 
 // New initializes storage, templates, routes, and background GC support.
 func New(cfg Config) (*Server, error) {
+	cfg.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	cfg.PreviewDomain = normalizePreviewDomain(cfg.PreviewDomain)
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -206,35 +208,49 @@ func (s *Server) registerRoutes() {
 	})
 }
 
-// ServeHTTP intercepts wildcard web preview subdomains before delegating to main routes.
+// ServeHTTP intercepts wildcard web preview hosts before delegating to main routes.
+// Any request matching PreviewDomain or *.PreviewDomain is strictly isolated from the
+// primary mux (never serving /admin, /api, or /r/* even for invalid/nested subdomains).
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if token, ok := s.extractPreviewSubdomain(r.Host); ok {
+	if isPreviewHost, token := s.matchPreviewHost(r.Host); isPreviewHost {
+		if token == "" {
+			setPublicPrivacyHeaders(w)
+			http.NotFound(w, r)
+			return
+		}
 		s.serveWebPreview(w, r, token, r.URL.Path)
 		return
 	}
 	s.mux.ServeHTTP(w, r)
 }
 
-func (s *Server) extractPreviewSubdomain(hostHeader string) (string, bool) {
-	pd := strings.ToLower(strings.TrimSpace(s.cfg.PreviewDomain))
+func (s *Server) matchPreviewHost(hostHeader string) (isPreviewHost bool, token string) {
+	pd := normalizePreviewDomain(s.cfg.PreviewDomain)
 	if pd == "" {
-		return "", false
+		return false, ""
 	}
 	host := hostHeader
 	if h, _, err := net.SplitHostPort(hostHeader); err == nil {
 		host = h
 	}
 	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if host == pd {
+		return true, ""
+	}
 	suffix := "." + pd
 	if !strings.HasSuffix(host, suffix) {
-		return "", false
+		return false, ""
 	}
 	sub := strings.TrimSuffix(host, suffix)
-	// Reject nested subdomains like a.b.<preview-domain>.
+	// Reject nested subdomains like a.b.<preview-domain> and invalid tokens.
 	if strings.Contains(sub, ".") {
-		return "", false
+		return true, ""
 	}
-	return model.NormalizeToken(sub)
+	tok, ok := model.NormalizeToken(sub)
+	if !ok {
+		return true, ""
+	}
+	return true, tok
 }
 
 func (s *Server) artifactDir(token string) string {

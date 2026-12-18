@@ -236,13 +236,30 @@ func TestWebPreviewSubdomainSPASecurityAndLifecycle(t *testing.T) {
 		t.Fatalf("expected 404 for missing static asset, got %d", rec.Code)
 	}
 
-	// Origin isolation: /admin on wildcard preview host must NOT serve Droplane admin panel.
-	req = httptest.NewRequest(http.MethodGet, "/admin", nil)
-	req.Host = created.Token + ".p.example.com"
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
-	if strings.Contains(rec.Body.String(), "DROPLANE_ADMIN_TOKEN") {
-		t.Fatal("origin isolation breach: preview subdomain served admin login page")
+	// Origin isolation: /admin, /healthz, /api on wildcard preview hosts (valid, invalid,
+	// nested, or apex preview domain) must NEVER fall through to the primary Droplane mux.
+	for _, tc := range []struct {
+		host string
+		path string
+		want int
+	}{
+		{created.Token + ".p.example.com", "/admin", http.StatusOK}, // SPA fallback returns app HTML, never admin panel
+		{"probe.p.example.com", "/admin", http.StatusNotFound},
+		{"probe.p.example.com", "/healthz", http.StatusNotFound},
+		{"probe.p.example.com", "/api/v1/releases", http.StatusNotFound},
+		{"a.b.p.example.com", "/admin", http.StatusNotFound},
+		{"p.example.com", "/admin", http.StatusNotFound},
+	} {
+		req = httptest.NewRequest(http.MethodGet, tc.path, nil)
+		req.Host = tc.host
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Fatalf("host=%s path=%s: expected HTTP %d, got %d", tc.host, tc.path, tc.want, rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), "DROPLANE_ADMIN_TOKEN") {
+			t.Fatalf("origin isolation breach on host=%s path=%s: served admin login page", tc.host, tc.path)
+		}
 	}
 
 	// Advance clock past TTL -> 410 Gone + GC reclaims disk files.
@@ -439,6 +456,20 @@ func TestAdminSessionAndStorageQuota(t *testing.T) {
 	srv.ServeHTTP(dashRec, dashReq)
 	if dashRec.Code != http.StatusOK || !strings.Contains(dashRec.Body.String(), "有效发布") {
 		t.Fatalf("expected authenticated admin dashboard, got %d", dashRec.Code)
+	}
+	if dashRec.Header().Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("expected X-Frame-Options=DENY on /admin, got %q", dashRec.Header().Get("X-Frame-Options"))
+	}
+
+	// Config validation rejects overlapping BaseURL and PreviewDomain hosts.
+	badCfg := Config{
+		BaseURL:       "https://p.example.com",
+		PreviewDomain: "p.example.com",
+		DataDir:       t.TempDir(),
+		AdminToken:    "admin-secret-token-0123456789",
+	}
+	if err := badCfg.Validate(); err == nil {
+		t.Fatal("expected Config.Validate to reject overlapping BaseURL and PreviewDomain")
 	}
 }
 

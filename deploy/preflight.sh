@@ -20,10 +20,12 @@ echo "--- listening ports (80/443/8090) ---"
 ss -lntup | grep -E '(:80 |:443 |:8090 |State)' || true
 echo "--- services ---"
 for svc in tailscaled caddy droplane docker; do
+  active="$(systemctl is-active "$svc" 2>/dev/null || true)"
+  enabled="$(systemctl is-enabled "$svc" 2>/dev/null || true)"
   printf "%-18s active=%-10s enabled=%s\n" \
     "$svc" \
-    "$(systemctl is-active "$svc" 2>/dev/null || echo inactive)" \
-    "$(systemctl is-enabled "$svc" 2>/dev/null || echo not-found)"
+    "${active:-inactive}" \
+    "${enabled:-not-found}"
 done
 echo "--- target paths ---"
 ls -ld /opt/droplane /etc/droplane /var/lib/droplane /etc/caddy 2>/dev/null || echo "(none exist yet)"

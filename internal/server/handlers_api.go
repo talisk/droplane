@@ -367,7 +367,7 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 				}
 			}
 		}
-		rel.FileName = ensureExt(firstNonEmpty(origFileName, appSlug+".apk"), ".apk")
+		rel.FileName = ensureExt(firstNonEmpty(origFileName, appSlug+".apk"), ".apk", false)
 		if err := moveFile(tmpPath, filepath.Join(artDir, rel.FileName)); err != nil {
 			writeAPIError(w, http.StatusInternalServerError, "failed to store apk")
 			return
@@ -426,7 +426,7 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 		if kind == model.KindIOSTrollStore && strings.HasSuffix(strings.ToLower(origFileName), ".tipa") {
 			defaultExt = ".tipa"
 		}
-		rel.FileName = ensureExt(firstNonEmpty(origFileName, appSlug+defaultExt), defaultExt)
+		rel.FileName = ensureExt(firstNonEmpty(origFileName, appSlug+defaultExt), defaultExt, true)
 		if err := moveFile(workingIPA, filepath.Join(artDir, rel.FileName)); err != nil {
 			writeAPIError(w, http.StatusInternalServerError, "failed to store ipa")
 			return
@@ -629,11 +629,12 @@ func sanitizeFileName(raw string) string {
 	return out
 }
 
-func ensureExt(name, ext string) string {
-	if strings.HasSuffix(strings.ToLower(name), ext) {
+func ensureExt(name, ext string, allowIOSAlt bool) string {
+	lower := strings.ToLower(name)
+	if strings.HasSuffix(lower, ext) {
 		return name
 	}
-	if strings.HasSuffix(strings.ToLower(name), ".ipa") || strings.HasSuffix(strings.ToLower(name), ".tipa") {
+	if allowIOSAlt && (strings.HasSuffix(lower, ".ipa") || strings.HasSuffix(lower, ".tipa")) {
 		return name
 	}
 	return name + ext
