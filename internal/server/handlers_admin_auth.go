@@ -186,23 +186,43 @@ func (s *Server) clearCookie(w http.ResponseWriter, name, path string, sameSite 
 	})
 }
 
+func canonicalHost(scheme, host string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if strings.EqualFold(scheme, "https") {
+		h = strings.TrimSuffix(h, ":443")
+	} else if strings.EqualFold(scheme, "http") {
+		h = strings.TrimSuffix(h, ":80")
+	}
+	return h
+}
+
 func (s *Server) verifySameOrigin(r *http.Request) bool {
-	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs == "cross-site" {
+	sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	if sfs == "cross-site" {
 		return false
 	}
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
 		return true
 	}
+	// Privacy extensions or pages previously loaded with Referrer-Policy: no-referrer
+	// can emit "Origin: null" on genuine same-origin POSTs. Accept it only when the
+	// browser's forbidden Sec-Fetch-Site header explicitly attests "same-origin".
+	if strings.EqualFold(origin, "null") {
+		return sfs == "same-origin"
+	}
 	parsedOrigin, err := url.Parse(origin)
 	if err != nil || parsedOrigin.Host == "" {
 		return false
 	}
-	if strings.EqualFold(parsedOrigin.Host, r.Host) {
+	originHost := canonicalHost(parsedOrigin.Scheme, parsedOrigin.Host)
+	if originHost == canonicalHost(parsedOrigin.Scheme, r.Host) {
 		return true
 	}
-	if parsedBase, err := url.Parse(s.cfg.BaseURL); err == nil && strings.EqualFold(parsedOrigin.Host, parsedBase.Host) {
-		return true
+	if parsedBase, err := url.Parse(s.cfg.BaseURL); err == nil && parsedBase.Host != "" {
+		if originHost == canonicalHost(parsedBase.Scheme, parsedBase.Host) {
+			return true
+		}
 	}
 	return false
 }
@@ -231,6 +251,11 @@ func (s *Server) requireAdminPost(w http.ResponseWriter, r *http.Request) (*stor
 
 func (s *Server) setAdminPageHeaders(w http.ResponseWriter) {
 	setPublicPrivacyHeaders(w)
+	// Admin pages submit same-origin POST forms; "no-referrer" causes browsers
+	// (Safari/Chrome per Fetch spec) to send "Origin: null" on form POSTs.
+	// "same-origin" preserves zero cross-origin referrer leakage while sending
+	// the real Origin header for same-origin CSRF checks.
+	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

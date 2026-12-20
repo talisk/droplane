@@ -1110,5 +1110,114 @@ func TestAdminStandaloneAuth2FAAndOIDCFlows(t *testing.T) {
 	}
 }
 
+func TestAdminSameOriginAndReferrerPolicy(t *testing.T) {
+	srv, _ := newTestServer(t, nil)
+
+	// 1. /admin login page must use Referrer-Policy: same-origin (not no-referrer, which causes
+	//    browsers to send Origin: null on same-origin form POSTs) while preserving noindex & DENY.
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /admin status=%d", rec.Code)
+	}
+	if got := rec.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Fatalf("GET /admin Referrer-Policy=%q, want same-origin", got)
+	}
+	if got := rec.Header().Get("X-Robots-Tag"); !strings.Contains(got, "noindex") {
+		t.Fatalf("GET /admin X-Robots-Tag=%q, want noindex", got)
+	}
+	if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
+		t.Fatalf("GET /admin X-Frame-Options=%q, want DENY", got)
+	}
+
+	// 2. Unit-check verifySameOrigin matrix (real Origin, default port, Origin: null, cross-site).
+	cases := []struct {
+		name   string
+		host   string
+		origin string
+		sfs    string
+		want   bool
+	}{
+		{"same-origin-https", "drop.example.com", "https://drop.example.com", "same-origin", true},
+		{"same-origin-default-port", "drop.example.com", "https://drop.example.com:443", "same-origin", true},
+		{"origin-null-with-same-origin-sfs", "drop.example.com", "null", "same-origin", true},
+		{"origin-null-without-sfs", "drop.example.com", "null", "", false},
+		{"origin-null-with-cross-site-sfs", "drop.example.com", "null", "cross-site", false},
+		{"origin-null-with-same-site-sfs", "drop.example.com", "null", "same-site", false},
+		{"evil-origin", "drop.example.com", "https://evil.example.com", "same-origin", false},
+		{"cross-site-sfs-even-matching-origin", "drop.example.com", "https://drop.example.com", "cross-site", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "https://"+tc.host+"/admin/security/account", nil)
+			req.Host = tc.host
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.sfs != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.sfs)
+			}
+			if got := srv.verifySameOrigin(req); got != tc.want {
+				t.Fatalf("verifySameOrigin(%s)=%v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+
+	// 3. End-to-end: authenticated session POST /admin/security/account works with real Origin
+	//    and with Origin: null + Sec-Fetch-Site: same-origin, but rejects Origin: null without Sec-Fetch-Site.
+	loginForm := url.Values{"mode": {"token"}, "token": {"admin-secret-token-0123456789"}}
+	loginReq := httptest.NewRequest(http.MethodPost, "https://drop.example.com/admin/login", strings.NewReader(loginForm.Encode()))
+	loginReq.Host = "drop.example.com"
+	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	loginReq.Header.Set("Origin", "https://drop.example.com")
+	loginReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	loginRec := httptest.NewRecorder()
+	srv.ServeHTTP(loginRec, loginReq)
+	sessCookie := findCookie(loginRec.Result().Cookies(), "droplane_admin")
+	if loginRec.Code != http.StatusSeeOther || sessCookie == nil {
+		t.Fatalf("expected login 303 + session cookie, got %d", loginRec.Code)
+	}
+
+	secReq := httptest.NewRequest(http.MethodGet, "https://drop.example.com/admin/security", nil)
+	secReq.AddCookie(sessCookie)
+	secRec := httptest.NewRecorder()
+	srv.ServeHTTP(secRec, secReq)
+	if got := secRec.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Fatalf("GET /admin/security Referrer-Policy=%q, want same-origin", got)
+	}
+	csrf := extractCSRF(t, secRec.Body.String())
+
+	// Blocked: Origin: null without Sec-Fetch-Site
+	acctForm := url.Values{
+		"_csrf":            {csrf},
+		"username":         {"opsadmin"},
+		"new_password":     {"SuperSecurePass2026!"},
+		"confirm_password": {"SuperSecurePass2026!"},
+	}
+	badPost := httptest.NewRequest(http.MethodPost, "https://drop.example.com/admin/security/account", strings.NewReader(acctForm.Encode()))
+	badPost.Host = "drop.example.com"
+	badPost.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badPost.Header.Set("Origin", "null")
+	badPost.AddCookie(sessCookie)
+	badRec := httptest.NewRecorder()
+	srv.ServeHTTP(badRec, badPost)
+	if badRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for Origin: null without Sec-Fetch-Site, got %d", badRec.Code)
+	}
+
+	// Allowed: Origin: null with Sec-Fetch-Site: same-origin
+	okPost := httptest.NewRequest(http.MethodPost, "https://drop.example.com/admin/security/account", strings.NewReader(acctForm.Encode()))
+	okPost.Host = "drop.example.com"
+	okPost.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	okPost.Header.Set("Origin", "null")
+	okPost.Header.Set("Sec-Fetch-Site", "same-origin")
+	okPost.AddCookie(sessCookie)
+	okRec := httptest.NewRecorder()
+	srv.ServeHTTP(okRec, okPost)
+	if okRec.Code != http.StatusSeeOther || !strings.Contains(okRec.Header().Get("Location"), "/admin/security?msg=") {
+		t.Fatalf("expected 303 redirect with msg on account creation, got %d loc=%s", okRec.Code, okRec.Header().Get("Location"))
+	}
+}
+
 var _ = io.Discard
 var _ = filepath.Join
