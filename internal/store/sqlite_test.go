@@ -121,14 +121,14 @@ func TestStoreAdminSummarySearchRetentionAndPurge(t *testing.T) {
 	if err := st.CreateGroup(ctx, &model.ReleaseGroup{
 		Token: "g1000000000000000000000001", AppSlug: "alpha", AppName: "Alpha App", Version: "1.2.0",
 		ReleaseTokens: []string{"a3000000000000000000000003", "a4000000000000000000000004"},
-		CreatedAt: now, ExpiresAt: &future,
+		CreatedAt:     now, ExpiresAt: &future,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.CreateGroup(ctx, &model.ReleaseGroup{
 		Token: "g2000000000000000000000002", AppSlug: "beta", AppName: "Beta App", Version: "1.9.0",
 		ReleaseTokens: []string{"b3000000000000000000000003"},
-		CreatedAt: now.Add(-4 * time.Hour), ExpiresAt: &future, RevokedAt: &revAt,
+		CreatedAt:     now.Add(-4 * time.Hour), ExpiresAt: &future, RevokedAt: &revAt,
 	}); err != nil {
 		t.Fatal(err)
 	}

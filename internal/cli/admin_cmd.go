@@ -41,16 +41,18 @@ func printAdminUsage(w io.Writer) {
 	fmt.Fprint(w, `Droplane Admin Utilities (offline password hashing & emergency server recovery)
 
 Usage:
-  droplane admin hash-password                      Generate a $pbkdf2-sha256$ hash for DROPLANE_ADMIN_PASSWORD_HASH (reads stdin)
+  droplane admin hash-password                      Generate a $pbkdf2-sha256$ hash for DROPLANE_ADMIN_PASSWORD_HASH (reads stdin, no-echo on TTY)
   droplane admin reset-password [--data-dir ./data] [--username admin]
-                                                    Reset standalone admin password directly in SQLite (reads password from stdin)
-  droplane admin reset-2fa      [--data-dir ./data] Disable TOTP 2FA on local SQLite and revoke active sessions
+                                                    Reset standalone admin password directly in SQLite (reads password from stdin, no-echo on TTY)
+  droplane admin reset-2fa      [--data-dir ./data] Disable TOTP 2FA on local SQLite and atomically revoke active sessions
 `)
 }
 
 func readPasswordLine(stdin io.Reader, stderr io.Writer, prompt string) (string, error) {
-	if fi, err := os.Stdin.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) != 0 && stdin == os.Stdin {
-		fmt.Fprint(stderr, prompt)
+	if f, ok := stdin.(*os.File); ok {
+		if fi, err := f.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) != 0 {
+			return readPasswordFromTTY(f, stderr, prompt)
+		}
 	}
 	br := bufio.NewReader(stdin)
 	line, err := br.ReadString('\n')
@@ -100,11 +102,11 @@ func runAdminReset2FA(args []string, stdout, stderr io.Writer) int {
 
 	ctx := context.Background()
 	now := time.Now().UTC()
-	if err := st.DisableAdminTOTP(ctx, now); err != nil {
-		fmt.Fprintf(stderr, "error disabling 2FA: %v\n", err)
+	revoked, err := st.DisableAdminTOTPAndRevokeSessions(ctx, now)
+	if err != nil {
+		fmt.Fprintf(stderr, "error disabling 2FA and revoking sessions: %v\n", err)
 		return 1
 	}
-	revoked, _ := st.DeleteAllAdminSessions(ctx)
 	fmt.Fprintf(stdout, "Disabled TOTP 2FA and revoked %d active admin session(s).\n", revoked)
 	return 0
 }
@@ -147,11 +149,11 @@ func runAdminResetPassword(args []string, stdout, stderr io.Writer) int {
 
 	ctx := context.Background()
 	now := time.Now().UTC()
-	if err := st.UpsertAdminAccount(ctx, normUser, hash, now); err != nil {
-		fmt.Fprintf(stderr, "error updating admin account: %v\n", err)
+	revoked, err := st.UpsertAdminAccountAndRevokeSessions(ctx, normUser, hash, "", now)
+	if err != nil {
+		fmt.Fprintf(stderr, "error updating admin account and revoking sessions: %v\n", err)
 		return 1
 	}
-	revoked, _ := st.DeleteAllAdminSessions(ctx)
 	fmt.Fprintf(stdout, "Updated standalone admin account %q and revoked %d active session(s).\n", normUser, revoked)
 	return 0
 }

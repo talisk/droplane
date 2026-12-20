@@ -1,0 +1,15 @@
+# Deny-by-default Docker build context using BuildKit/Moby strict file allowlisting.
+# Do NOT un-ignore whole directories (`!cmd/`, `!internal/`), which would re-include arbitrary files inside them.
+**
+!go.mod
+!go.sum
+!cmd/**/*.go
+!internal/**/*.go
+!internal/server/ui/templates/*.html
+!internal/server/ui/static/*.css
+!internal/server/ui/static/*.svg
+!internal/server/ui/static/*.png
+!internal/server/ui/static/*.ico
+
+# Exclude Go tests from production image build context.
+**/*_test.go

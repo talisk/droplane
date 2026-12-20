@@ -47,13 +47,13 @@ docker compose up -d
 
 | Topology | DNS Required | Web Preview URL | Best For |
 | --- | --- | --- | --- |
-| **Wildcard Preview Domain** (Recommended) | `drop.example.com` + `*.p.example.com` (DNS-01 TLS) | `https://<token>.p.example.com/` | Full origin isolation from `/admin` + zero-config root-path SPAs (Vite, Next, Vue, React) |
-| **Single-Domain Mode** | `drop.example.com` only (standard HTTP-01 TLS) | `https://drop.example.com/w/<token>/` | Fastest setup when DNS-01 wildcard certs are unavailable (leave `DROPLANE_PREVIEW_DOMAIN=` empty) |
+| **Wildcard Preview Domain** (Recommended) | `drop.example.com` + `*.p.example.com` (DNS-01 TLS) | `https://<token>.p.example.com/` | Full origin isolation from `/admin` (primary-domain `/w/<token>/` is disabled) + zero-config root-path SPAs (Vite, Next, Vue, React) |
+| **Single-Domain Mode** | `drop.example.com` only (standard HTTP-01 TLS) | `https://drop.example.com/w/<token>/` | Fastest setup when DNS-01 wildcard certs are unavailable (leave `DROPLANE_PREVIEW_DOMAIN=` empty; `/w/<token>/` runs under an opaque-origin CSP sandbox without `allow-same-origin` to isolate `/admin` — note that apps requiring `localStorage`, cookies, or same-origin credentialed fetches/ES module cross-checks should use Wildcard Preview Domain mode instead) |
 
 ### Reverse Proxy Templates
 - **Caddy** (recommended for automatic HTTPS & DNS-01 wildcards): [Caddyfile.example](Caddyfile.example) and optional DNS plugin builder [caddy-dns-tencentcloud.Dockerfile.example](caddy-dns-tencentcloud.Dockerfile.example) (swap the `--with` module for `cloudflare`, `route53`, `alidns`, etc.).
 - **Nginx** (standard VPS / 1Panel / existing Nginx): [nginx.conf.example](nginx.conf.example) — includes streaming uploads (`proxy_request_buffering off`), large upload body limit (`512m`), unspoofable `X-Forwarded-For` / `X-Real-IP`, and optional `/admin` CIDR restriction.
-- **Cloudflare Tunnel / Tailscale Funnel / Traefik**: Point the tunnel/router target to `http://127.0.0.1:8090`, set `DROPLANE_BASE_URL=https://drop.example.com`, set `DROPLANE_TRUST_PROXY=true`, and leave `DROPLANE_PREVIEW_DOMAIN` empty for single-domain mode (or configure a wildcard route for `*.p.example.com`).
+- **Cloudflare Tunnel / Tailscale Funnel / Traefik**: Point the tunnel/router target to `http://127.0.0.1:8090`, set `DROPLANE_BASE_URL=https://drop.example.com`, set `DROPLANE_TRUST_PROXY=true` (and set `DROPLANE_TRUSTED_PROXY_CIDRS` to your proxy peer IP/CIDR if the proxy connects over a non-loopback interface such as a Docker bridge), and leave `DROPLANE_PREVIEW_DOMAIN` empty for single-domain mode (or configure a wildcard route for `*.p.example.com`).
 
 > **iOS OTA requirement**: iOS `itms-services://` Ad-Hoc installs require a publicly trusted HTTPS certificate on `DROPLANE_BASE_URL`.
 
@@ -67,7 +67,7 @@ Droplane separates **CLI / CI automation tokens** (`DROPLANE_ADMIN_TOKEN`, `DROP
 | --- | --- | --- | --- |
 | **1. Hybrid Dual-Mode (Private OIDC + Public 2FA)** | Yes | **No** (LAN/Tailnet only) | Set `DROPLANE_OIDC_*` + `DROPLANE_OIDC_AUTO_REDIRECT=false` + `DROPLANE_ADMIN_ALLOW_TOKEN_LOGIN=false`; enroll **Standalone Account + TOTP 2FA** in `/admin/security`. Use 1-click SSO on LAN/VPN, and Password + 6-digit TOTP on public 4G/5G without exposing your homelab IdP. |
 | **2. Standalone Account + TOTP 2FA** | Yes | None needed | Zero external dependencies. Sign in once (or bootstrap via `DROPLANE_ADMIN_USERNAME` + `DROPLANE_ADMIN_PASSWORD_HASH`), enroll TOTP 2FA in `/admin/security`, and set `DROPLANE_ADMIN_ALLOW_TOKEN_LOGIN=false`. |
-| **3. Public OIDC SSO-Only** | Yes | Yes | Set `DROPLANE_OIDC_*` + `DROPLANE_OIDC_ALLOWED_GROUPS` + `DROPLANE_OIDC_AUTO_REDIRECT=true` + `DROPLANE_ADMIN_ALLOW_TOKEN_LOGIN=false` (append `/admin?local=1` to bypass auto-redirect). |
+| **3. Enforced OIDC SSO-Only** | Yes | Yes | Set `DROPLANE_OIDC_*` + `DROPLANE_OIDC_ALLOWED_GROUPS` + `DROPLANE_ADMIN_OIDC_ONLY=true`. Server-side disables local password login, token web login, online local account edits, and revokes non-OIDC sessions. Emergency recovery uses offline host CLI only. |
 | **4. Network-Restricted `/admin`** | **No** (VPN/Tailnet/LAN only) | Optional | Uncomment the `/admin` IP/CIDR allowlist block in [Caddyfile.example](Caddyfile.example) or [nginx.conf.example](nginx.conf.example); pair with Standalone 2FA, OIDC, or Admin Token inside your private network. |
 
 See [oidc-authentik.md](oidc-authentik.md) for complete TOTP 2FA, authentik, Authelia, Keycloak, and Pocket ID setup guides.
@@ -81,7 +81,14 @@ See [oidc-authentik.md](oidc-authentik.md) for complete TOTP 2FA, authentik, Aut
   bash deploy/preflight.sh user@your-vps drop.example.com probe.p.example.com
   ```
 - **Zero-downtime binary upgrade (systemd)**: place the new binary in `/opt/droplane/releases/<tag>/droplane`, switch symlink `/opt/droplane/current`, and run `systemctl restart droplane.service`. SQLite migrations run automatically on startup.
-- **Backup**: back up `/etc/droplane/env` (or `.env`) and `/var/lib/droplane/droplane.db` (e.g. `sqlite3 /var/lib/droplane/droplane.db ".backup /tmp/droplane-backup.db"`). Artifact files under `/var/lib/droplane/artifacts/` are ephemeral by TTL.
+- **Backup (encrypted & access-controlled)**: `droplane.db` contains release tokens and encrypted TOTP seeds (protected by `DROPLANE_DATA_ENCRYPTION_KEY` or `DROPLANE_ADMIN_TOKEN`), while `/etc/droplane/env` (or `.env`) holds the root keys. Always back them up **separately** with strict `0600` permissions and independent encryption, and securely shred expired backup copies:
+  ```bash
+  umask 077
+  sqlite3 /var/lib/droplane/droplane.db ".backup /var/backups/droplane/droplane-$(date -u +%Y%m%d).db"
+  # Encrypt backup with an offline key stored separately from /etc/droplane/env (e.g. age or gpg), then remove plaintext .db
+  # age -r "<recipient-pubkey>" -o /var/backups/droplane/droplane.db.age /var/backups/droplane/droplane-YYYYMMDD.db && rm -f /var/backups/droplane/droplane-YYYYMMDD.db
+  ```
+  Artifact files under `/var/lib/droplane/artifacts/` are ephemeral by TTL.
 - **Offline admin recovery** (lost 2FA device or forgotten standalone password):
   ```bash
   # Disable 2FA and revoke active web sessions
@@ -91,3 +98,4 @@ See [oidc-authentik.md](oidc-authentik.md) for complete TOTP 2FA, authentik, Aut
   printf '%s\n' 'NewStrongPasswordHere' | droplane admin reset-password --data-dir /var/lib/droplane --username admin
   ```
   *(In Docker: `docker exec -i droplane droplane admin reset-2fa --data-dir /data`)*
+- **Pinned build inputs & CI updates**: `Dockerfile` base images are pinned by multi-arch digest and `.github/workflows/ci.yml` pins GitHub Actions by full commit SHA plus `govulncheck` and `gitleaks` by explicit module version. When upgrading base images, Actions, or Go versions, verify the new upstream digest/SHA, run `go mod verify`, `go test -race ./...`, `govulncheck`, and `gitleaks`, and record the updated versions in the release commit.

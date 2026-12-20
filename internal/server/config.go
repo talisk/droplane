@@ -1,50 +1,90 @@
 package server
 
 import (
+	"crypto/subtle"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/talisk/droplane/internal/artifact"
 	"github.com/talisk/droplane/internal/auth"
+	"github.com/talisk/droplane/internal/model"
 	"github.com/talisk/droplane/internal/signer"
 )
 
 // Config controls the Droplane HTTP server runtime.
 type Config struct {
-	ListenAddr           string
-	BaseURL              string // e.g. https://drop.example.com
-	PreviewDomain        string // optional wildcard domain for web previews, e.g. p.example.com
-	DataDir              string
-	AdminToken           string   // required: full API + fallback Admin UI access
-	UploadTokens         []string // optional: upload-only Bearer tokens
-	AdminUsername        string   // optional: bootstrap standalone admin username
-	AdminPassword        string   // optional: bootstrap plaintext password (hashed on first start)
-	AdminPasswordHash    string   // optional: bootstrap PHC hash ($pbkdf2-sha256$...)
-	AdminAllowTokenLogin *bool    // optional env override: allow/disallow DROPLANE_ADMIN_TOKEN web login
-	AdminSessionTTL      time.Duration
-	TrustProxyHeaders    *bool // optional: trust X-Forwarded-For/X-Real-IP (default true on loopback)
-	OIDC                 auth.OIDCConfig
-	DefaultTTL           time.Duration
-	MaxUploadBytes       int64
-	MaxWebExtractSize    int64
-	MaxWebFiles          int
-	MaxStorageBytes      int64
-	MaxReleasesPerApp    int
-	GCInterval           time.Duration
-	WebhookURL           string
-	BarkURL              string
-	ZSign                signer.ZSignConfig
-	Version              string
-	Commit               string
+	ListenAddr             string
+	BaseURL                string // e.g. https://drop.example.com
+	PreviewDomain          string // optional wildcard domain for web previews, e.g. p.example.com
+	DataDir                string
+	AdminToken             string   // required: full API + fallback Admin UI access
+	UploadTokens           []string // optional: upload tokens (supports "app1+app2:secret" scoping or unscoped "secret")
+	SignTokens             []string // optional: dedicated tokens authorized for server-side zsign re-signing
+	DataEncryptionKey      string   // optional: independent key for encrypting TOTP seeds at rest (defaults to AdminToken)
+	AdminUsername          string   // optional: bootstrap standalone admin username
+	AdminPassword          string   // optional: bootstrap plaintext password (hashed on first start)
+	AdminPasswordHash      string   // optional: bootstrap PHC hash ($pbkdf2-sha256$...)
+	AdminAllowTokenLogin   *bool    // optional env override: allow/disallow DROPLANE_ADMIN_TOKEN web login
+	AdminOIDCOnly          bool     // optional: enforce OIDC-only web login and disable local/token web auth & online local account edits
+	AdminSessionTTL        time.Duration
+	TrustProxyHeaders      *bool    // optional: trust X-Forwarded-For/X-Real-IP from trusted proxy peers
+	TrustedProxyCIDRs      []string // optional: explicit proxy peer IPs/CIDRs whose forwarded headers are trusted
+	OIDC                   auth.OIDCConfig
+	DefaultTTL             time.Duration
+	MaxUploadBytes         int64
+	MaxWebExtractSize      int64
+	MaxWebFiles            int
+	MaxStorageBytes        int64
+	MinFreeDiskBytes       int64 // optional volume free-space safety margin covering SQLite, WAL, and OS headroom
+	MaxReleasesPerApp      int
+	MaxConcurrentUploads   int
+	GCInterval             time.Duration
+	WebhookURL             string
+	BarkURL                string
+	ZSign                  signer.ZSignConfig
+	APKSignerBin           string   // optional path to Android apksigner binary for cryptographic APK verification
+	APKAllowedSignerSHA256 []string // optional allowlist of APK signer certificate SHA-256 digests
+	APKRequireVerified     bool     // optional: reject APKs unless cryptographically verified via apksigner
+	Version                string
+	Commit                 string
+	envParseErrors         []string // populated by DefaultConfig when security-sensitive env vars are malformed
 }
 
 // DefaultConfig loads sensible defaults and environment overrides.
 func DefaultConfig() Config {
+	var envErrs []string
+	optBool := func(key string) *bool {
+		v, err := parseStrictOptionalBoolEnv(key)
+		if err != nil {
+			envErrs = append(envErrs, err.Error())
+			return nil
+		}
+		return v
+	}
+	reqBool := func(key string, fallback bool) bool {
+		v, err := parseStrictOptionalBoolEnv(key)
+		if err != nil {
+			envErrs = append(envErrs, err.Error())
+			return fallback
+		}
+		if v == nil {
+			return fallback
+		}
+		return *v
+	}
+
 	baseURL := strings.TrimRight(envOr("DROPLANE_BASE_URL", "http://127.0.0.1:8090"), "/")
 	oidcRedirect := strings.TrimSpace(os.Getenv("DROPLANE_OIDC_REDIRECT_URL"))
+	appBundles, abErr := parseAppBundlesMap(os.Getenv("DROPLANE_ZSIGN_APP_BUNDLES"))
+	if abErr != nil {
+		envErrs = append(envErrs, abErr.Error())
+	}
+
 	cfg := Config{
 		ListenAddr:           envOr("DROPLANE_LISTEN", "127.0.0.1:8090"),
 		BaseURL:              baseURL,
@@ -52,12 +92,16 @@ func DefaultConfig() Config {
 		DataDir:              envOr("DROPLANE_DATA_DIR", "./data"),
 		AdminToken:           strings.TrimSpace(os.Getenv("DROPLANE_ADMIN_TOKEN")),
 		UploadTokens:         splitCSV(os.Getenv("DROPLANE_UPLOAD_TOKENS")),
+		SignTokens:           splitCSV(os.Getenv("DROPLANE_SIGN_TOKENS")),
+		DataEncryptionKey:    strings.TrimSpace(os.Getenv("DROPLANE_DATA_ENCRYPTION_KEY")),
 		AdminUsername:        strings.TrimSpace(os.Getenv("DROPLANE_ADMIN_USERNAME")),
 		AdminPassword:        os.Getenv("DROPLANE_ADMIN_PASSWORD"),
 		AdminPasswordHash:    strings.TrimSpace(os.Getenv("DROPLANE_ADMIN_PASSWORD_HASH")),
-		AdminAllowTokenLogin: parseOptionalBoolEnv("DROPLANE_ADMIN_ALLOW_TOKEN_LOGIN"),
+		AdminAllowTokenLogin: optBool("DROPLANE_ADMIN_ALLOW_TOKEN_LOGIN"),
+		AdminOIDCOnly:        reqBool("DROPLANE_ADMIN_OIDC_ONLY", false),
 		AdminSessionTTL:      parseDurationEnv("DROPLANE_ADMIN_SESSION_TTL", 7*24*time.Hour),
-		TrustProxyHeaders:    parseOptionalBoolEnv("DROPLANE_TRUST_PROXY"),
+		TrustProxyHeaders:    optBool("DROPLANE_TRUST_PROXY"),
+		TrustedProxyCIDRs:    splitCSV(os.Getenv("DROPLANE_TRUSTED_PROXY_CIDRS")),
 		OIDC: auth.OIDCConfig{
 			Issuer:          strings.TrimSpace(os.Getenv("DROPLANE_OIDC_ISSUER")),
 			ClientID:        strings.TrimSpace(os.Getenv("DROPLANE_OIDC_CLIENT_ID")),
@@ -68,35 +112,88 @@ func DefaultConfig() Config {
 			AllowedEmails:   splitCSV(os.Getenv("DROPLANE_OIDC_ALLOWED_EMAILS")),
 			AllowedSubjects: splitCSV(os.Getenv("DROPLANE_OIDC_ALLOWED_SUBJECTS")),
 			AllowedGroups:   splitCSV(os.Getenv("DROPLANE_OIDC_ALLOWED_GROUPS")),
-			AutoRedirect:    parseBoolEnv("DROPLANE_OIDC_AUTO_REDIRECT", false),
+			AutoRedirect:    reqBool("DROPLANE_OIDC_AUTO_REDIRECT", false),
 			CAFile:          strings.TrimSpace(os.Getenv("DROPLANE_OIDC_CA_FILE")),
 		},
-		DefaultTTL:        parseDurationEnv("DROPLANE_DEFAULT_TTL", 7*24*time.Hour),
-		MaxUploadBytes:    parseInt64Env("DROPLANE_MAX_UPLOAD_MB", 512) << 20,
-		MaxWebExtractSize: parseInt64Env("DROPLANE_MAX_WEB_MB", 256) << 20,
-		MaxWebFiles:       int(parseInt64Env("DROPLANE_MAX_WEB_FILES", 5000)),
-		MaxStorageBytes:   parseInt64Env("DROPLANE_MAX_STORAGE_GB", 15) << 30,
-		MaxReleasesPerApp: int(parseInt64Env("DROPLANE_MAX_RELEASES_PER_APP", 20)),
-		GCInterval:        parseDurationEnv("DROPLANE_GC_INTERVAL", 10*time.Minute),
-		WebhookURL:        strings.TrimSpace(os.Getenv("DROPLANE_WEBHOOK_URL")),
-		BarkURL:           strings.TrimSpace(os.Getenv("DROPLANE_BARK_URL")),
+		DefaultTTL:             parseDurationEnv("DROPLANE_DEFAULT_TTL", 7*24*time.Hour),
+		MaxUploadBytes:         parseInt64Env("DROPLANE_MAX_UPLOAD_MB", 512) << 20,
+		MaxWebExtractSize:      parseInt64Env("DROPLANE_MAX_WEB_MB", 256) << 20,
+		MaxWebFiles:            int(parseInt64Env("DROPLANE_MAX_WEB_FILES", 5000)),
+		MaxStorageBytes:        parseInt64Env("DROPLANE_MAX_STORAGE_GB", 15) << 30,
+		MinFreeDiskBytes:       parseInt64Env("DROPLANE_MIN_FREE_DISK_MB", 256) << 20,
+		MaxReleasesPerApp:      int(parseInt64Env("DROPLANE_MAX_RELEASES_PER_APP", 20)),
+		MaxConcurrentUploads:   int(parseInt64Env("DROPLANE_MAX_CONCURRENT_UPLOADS", 4)),
+		GCInterval:             parseDurationEnv("DROPLANE_GC_INTERVAL", 10*time.Minute),
+		WebhookURL:             strings.TrimSpace(os.Getenv("DROPLANE_WEBHOOK_URL")),
+		BarkURL:                strings.TrimSpace(os.Getenv("DROPLANE_BARK_URL")),
+		APKSignerBin:           strings.TrimSpace(os.Getenv("DROPLANE_APKSIGNER_BIN")),
+		APKAllowedSignerSHA256: splitCSV(os.Getenv("DROPLANE_APK_ALLOWED_SIGNER_SHA256")),
+		APKRequireVerified:     reqBool("DROPLANE_APK_REQUIRE_VERIFIED_SIGNATURE", false),
 		ZSign: signer.ZSignConfig{
-			BinaryPath:    envOr("DROPLANE_ZSIGN_BIN", "zsign"),
-			P12Path:       strings.TrimSpace(os.Getenv("DROPLANE_ZSIGN_P12")),
-			P12Password:   os.Getenv("DROPLANE_ZSIGN_P12_PASSWORD"),
-			ProvisionPath: strings.TrimSpace(os.Getenv("DROPLANE_ZSIGN_PROVISION")),
+			BinaryPath:        envOr("DROPLANE_ZSIGN_BIN", "zsign"),
+			P12Path:           strings.TrimSpace(os.Getenv("DROPLANE_ZSIGN_P12")),
+			CertPath:          strings.TrimSpace(os.Getenv("DROPLANE_ZSIGN_CERT")),
+			P12Password:       os.Getenv("DROPLANE_ZSIGN_P12_PASSWORD"),
+			ProvisionPath:     strings.TrimSpace(os.Getenv("DROPLANE_ZSIGN_PROVISION")),
+			AllowedApps:       splitCSV(os.Getenv("DROPLANE_ZSIGN_ALLOWED_APPS")),
+			AllowedBundleIDs:  splitCSV(os.Getenv("DROPLANE_ZSIGN_ALLOWED_BUNDLE_IDS")),
+			AllowedTeamIDs:    splitCSV(os.Getenv("DROPLANE_ZSIGN_ALLOWED_TEAM_IDS")),
+			AllowedAppBundles: appBundles,
 		},
+		envParseErrors: envErrs,
 	}
 	return cfg
 }
 
 // Validate checks required server configuration before startup.
 func (c Config) Validate() error {
-	if len(c.AdminToken) < 16 {
-		return fmt.Errorf("DROPLANE_ADMIN_TOKEN must be set and at least 16 characters")
+	if len(c.envParseErrors) > 0 {
+		return fmt.Errorf("invalid configuration: %s", strings.Join(c.envParseErrors, "; "))
 	}
+	if err := validateSecretToken("DROPLANE_ADMIN_TOKEN", c.AdminToken); err != nil {
+		return err
+	}
+	seenSecrets := []string{c.AdminToken}
+	if c.DataEncryptionKey != "" {
+		if err := validateSecretToken("DROPLANE_DATA_ENCRYPTION_KEY", c.DataEncryptionKey); err != nil {
+			return err
+		}
+		if subtle.ConstantTimeCompare([]byte(c.DataEncryptionKey), []byte(c.AdminToken)) == 1 {
+			return fmt.Errorf("DROPLANE_DATA_ENCRYPTION_KEY must not reuse DROPLANE_ADMIN_TOKEN")
+		}
+		seenSecrets = append(seenSecrets, c.DataEncryptionKey)
+	}
+
+	checkTokenList := func(envName string, rawList []string) error {
+		for idx, entry := range rawList {
+			secret, _, err := parseScopedTokenEntry(entry)
+			if err != nil {
+				return fmt.Errorf("%s entry #%d: %w", envName, idx+1, err)
+			}
+			if err := validateSecretToken(fmt.Sprintf("%s entry #%d", envName, idx+1), secret); err != nil {
+				return err
+			}
+			for _, existing := range seenSecrets {
+				if subtle.ConstantTimeCompare([]byte(secret), []byte(existing)) == 1 {
+					return fmt.Errorf("%s entry #%d must not reuse an existing or cross-role token", envName, idx+1)
+				}
+			}
+			seenSecrets = append(seenSecrets, secret)
+		}
+		return nil
+	}
+	if err := checkTokenList("DROPLANE_UPLOAD_TOKENS", c.UploadTokens); err != nil {
+		return err
+	}
+	if err := checkTokenList("DROPLANE_SIGN_TOKENS", c.SignTokens); err != nil {
+		return err
+	}
+
 	if c.BaseURL == "" {
 		return fmt.Errorf("DROPLANE_BASE_URL is required")
+	}
+	if err := validateTransportURL("DROPLANE_BASE_URL", c.BaseURL); err != nil {
+		return err
 	}
 	if c.DataDir == "" {
 		return fmt.Errorf("DROPLANE_DATA_DIR is required")
@@ -126,13 +223,153 @@ func (c Config) Validate() error {
 	if (strings.TrimSpace(c.OIDC.Issuer) != "") != (strings.TrimSpace(c.OIDC.ClientID) != "") {
 		return fmt.Errorf("DROPLANE_OIDC_ISSUER and DROPLANE_OIDC_CLIENT_ID must both be set when enabling OIDC")
 	}
+	if c.AdminOIDCOnly {
+		if !c.OIDC.Enabled() {
+			return fmt.Errorf("DROPLANE_ADMIN_OIDC_ONLY requires DROPLANE_OIDC_ISSUER and DROPLANE_OIDC_CLIENT_ID")
+		}
+		if c.AdminAllowTokenLogin != nil && *c.AdminAllowTokenLogin {
+			return fmt.Errorf("DROPLANE_ADMIN_OIDC_ONLY cannot be combined with DROPLANE_ADMIN_ALLOW_TOKEN_LOGIN=true")
+		}
+	}
 	if c.OIDC.Enabled() {
-		parsed, err := url.Parse(strings.TrimSpace(c.OIDC.Issuer))
-		if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
-			return fmt.Errorf("DROPLANE_OIDC_ISSUER must be a valid http(s) URL")
+		if err := auth.ValidateOIDCEndpointURL(c.OIDC.Issuer, false); err != nil {
+			return fmt.Errorf("DROPLANE_OIDC_ISSUER: %w", err)
+		}
+		if strings.TrimSpace(c.OIDC.RedirectURL) != "" {
+			if err := auth.ValidateOIDCEndpointURL(c.OIDC.RedirectURL, false); err != nil {
+				return fmt.Errorf("DROPLANE_OIDC_REDIRECT_URL: %w", err)
+			}
+		}
+	}
+	if c.WebhookURL != "" {
+		if err := validateTransportURL("DROPLANE_WEBHOOK_URL", c.WebhookURL); err != nil {
+			return err
+		}
+	}
+	if c.BarkURL != "" {
+		if err := validateTransportURL("DROPLANE_BARK_URL", c.BarkURL); err != nil {
+			return err
+		}
+	}
+	if _, err := parseTrustedProxyCIDRs(c.TrustedProxyCIDRs); err != nil {
+		return err
+	}
+	for idx, rawDigest := range c.APKAllowedSignerSHA256 {
+		if _, err := artifact.NormalizeStrictSHA256Digest(rawDigest); err != nil {
+			return fmt.Errorf("DROPLANE_APK_ALLOWED_SIGNER_SHA256 entry #%d: %w", idx+1, err)
 		}
 	}
 	return nil
+}
+
+// validateSecretToken enforces minimum length, non-placeholder, and basic entropy constraints
+// without ever embedding the raw token value in error messages.
+func validateSecretToken(role, raw string) error {
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return fmt.Errorf("%s must be set without leading/trailing whitespace", role)
+	}
+	if len(raw) < 16 {
+		return fmt.Errorf("%s must be at least 16 characters", role)
+	}
+	for _, r := range raw {
+		if r < 0x21 || r > 0x7e {
+			return fmt.Errorf("%s contains invalid whitespace or control characters", role)
+		}
+	}
+	lower := strings.ToLower(raw)
+	for _, bad := range []string{
+		"replace_with", "replace-with", "changeme", "change_me", "change-me",
+		"your-token", "your_token", "placeholder", "insert_", "secret_here",
+		"todo_replace", "<token>",
+	} {
+		if strings.Contains(lower, bad) {
+			return fmt.Errorf("%s appears to use a template placeholder value; generate a unique random secret", role)
+		}
+	}
+	distinct := make(map[byte]struct{}, 8)
+	for i := 0; i < len(raw); i++ {
+		distinct[raw[i]] = struct{}{}
+	}
+	if len(distinct) < 4 {
+		return fmt.Errorf("%s has insufficient character diversity; generate a random secret", role)
+	}
+	return nil
+}
+
+// parseScopedTokenEntry parses either an unscoped "<secret>" or app-scoped "<app1>[+<app2>...]:<secret>".
+func parseScopedTokenEntry(raw string) (secret string, allowedApps []string, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil, fmt.Errorf("empty token entry")
+	}
+	scopePart, secPart, hasColon := strings.Cut(trimmed, ":")
+	if !hasColon {
+		return trimmed, nil, nil
+	}
+	scopePart = strings.TrimSpace(scopePart)
+	secPart = strings.TrimSpace(secPart)
+	if scopePart == "" || secPart == "" {
+		return "", nil, fmt.Errorf("invalid scoped token syntax (expected app1+app2:secret)")
+	}
+	for _, rawApp := range strings.Split(scopePart, "+") {
+		rawApp = strings.TrimSpace(rawApp)
+		if rawApp == "" {
+			return "", nil, fmt.Errorf("empty app slug in token scope")
+		}
+		slug, normErr := model.NormalizeSlug(rawApp)
+		if normErr != nil {
+			return "", nil, fmt.Errorf("invalid app slug in token scope")
+		}
+		allowedApps = append(allowedApps, slug)
+	}
+	return secPart, allowedApps, nil
+}
+
+func validateTransportURL(name, raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" || u.User != nil {
+		return fmt.Errorf("%s must be a valid http(s) URL", name)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "https":
+		return nil
+	case "http":
+		if !auth.IsLoopbackHost(u.Hostname()) {
+			return fmt.Errorf("%s must use https for non-loopback hosts", name)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%s must use https (or http only on loopback)", name)
+	}
+}
+
+func parseTrustedProxyCIDRs(rawList []string) ([]netip.Prefix, error) {
+	if len(rawList) == 0 {
+		return nil, nil
+	}
+	out := make([]netip.Prefix, 0, len(rawList))
+	for _, raw := range rawList {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if strings.Contains(s, "/") {
+			p, err := netip.ParsePrefix(s)
+			if err != nil {
+				return nil, fmt.Errorf("invalid DROPLANE_TRUSTED_PROXY_CIDRS entry %q: %w", s, err)
+			}
+			out = append(out, p.Masked())
+		} else {
+			ip, err := netip.ParseAddr(s)
+			if err != nil {
+				return nil, fmt.Errorf("invalid DROPLANE_TRUSTED_PROXY_CIDRS entry %q: %w", s, err)
+			}
+			ip = ip.Unmap()
+			out = append(out, netip.PrefixFrom(ip, ip.BitLen()))
+		}
+	}
+	return out, nil
 }
 
 func normalizePreviewDomain(raw string) string {
@@ -179,28 +416,50 @@ func splitSpacesOrCSV(raw string) []string {
 	return out
 }
 
-func parseBoolEnv(key string, fallback bool) bool {
-	if p := parseOptionalBoolEnv(key); p != nil {
-		return *p
-	}
-	return fallback
-}
-
-func parseOptionalBoolEnv(key string) *bool {
+func parseStrictOptionalBoolEnv(key string) (*bool, error) {
 	raw := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
 	if raw == "" {
-		return nil
+		return nil, nil
 	}
 	switch raw {
 	case "1", "true", "yes", "on":
 		v := true
-		return &v
+		return &v, nil
 	case "0", "false", "no", "off":
 		v := false
-		return &v
+		return &v, nil
 	default:
-		return nil
+		return nil, fmt.Errorf("invalid boolean value for %s (expected true/false/1/0)", key)
 	}
+}
+
+func parseAppBundlesMap(raw string) (map[string][]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	out := make(map[string][]string)
+	for _, item := range splitCSV(raw) {
+		appPart, bundlePart, ok := strings.Cut(item, "=")
+		if !ok {
+			return nil, fmt.Errorf("invalid DROPLANE_ZSIGN_APP_BUNDLES entry (expected app=bundle.pattern)")
+		}
+		slug, err := model.NormalizeSlug(appPart)
+		if err != nil {
+			return nil, fmt.Errorf("invalid app slug in DROPLANE_ZSIGN_APP_BUNDLES")
+		}
+		for _, bp := range strings.Split(bundlePart, "+") {
+			bp = strings.TrimSpace(bp)
+			if bp == "" {
+				continue
+			}
+			out[slug] = append(out[slug], bp)
+		}
+		if len(out[slug]) == 0 {
+			return nil, fmt.Errorf("empty bundle pattern in DROPLANE_ZSIGN_APP_BUNDLES")
+		}
+	}
+	return out, nil
 }
 
 func parseInt64Env(key string, fallback int64) int64 {

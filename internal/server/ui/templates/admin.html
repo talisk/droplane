@@ -18,7 +18,7 @@
         <span class="brand-env">Console</span>
       </div>
       <p class="subtitle" style="margin-bottom: 18px;">
-        {{if or .HasLocalAccount .OIDCEnabled}}请验证管理员身份以访问部署控制台。{{else}}请输入管理员令牌以访问部署管理台。{{end}}
+        {{if .OIDCOnly}}当前已启用强制 OIDC 单点登录模式，请通过身份提供方完成验证。{{else if or .HasLocalAccount .OIDCEnabled}}请验证管理员身份以访问部署控制台。{{else}}请输入管理员令牌以访问部署管理台。{{end}}
       </p>
 
       {{if .Error}}
@@ -113,6 +113,9 @@
         <span class="notice-msg">{{template "ico-check"}}<span>{{.Notice}}</span></span>
         <a class="notice-close" href="/admin{{if .HasFilter}}?app={{.AppFilter}}&amp;kind={{.KindFilter}}&amp;q={{.QueryFilter}}{{if .IncludeClosed}}&amp;all=1{{end}}{{end}}">关闭提示</a>
       </div>
+    {{end}}
+    {{if .Error}}
+      <div class="error-bar">{{template "ico-alert"}}<div class="banner-text">{{.Error}}</div></div>
     {{end}}
 
     <!-- Key Metrics -->
@@ -534,10 +537,10 @@
               <td>
                 <div class="row-actions">
                   {{if .IsActive}}
-                    <a class="link-action" href="{{.URLs.LandingURL}}" target="_blank" rel="noopener">验收页</a>
-                    {{if .URLs.WebPreviewURL}}<a class="link-action" href="{{.URLs.WebPreviewURL}}" target="_blank" rel="noopener">预览</a>{{end}}
-                    <a class="link-action" href="{{.URLs.QRPNGURL}}" target="_blank" rel="noopener">二维码</a>
-                    {{if .URLs.QRInstallPNGURL}}<a class="link-action" href="{{.URLs.QRInstallPNGURL}}" target="_blank" rel="noopener">直装码</a>{{end}}
+                    <a class="link-action" href="{{.URLs.LandingURL}}" target="_blank" rel="noopener noreferrer">验收页</a>
+                    {{if .URLs.WebPreviewURL}}<a class="link-action" href="{{.URLs.WebPreviewURL}}" target="_blank" rel="noopener noreferrer">预览</a>{{end}}
+                    <a class="link-action" href="{{.URLs.QRPNGURL}}" target="_blank" rel="noopener noreferrer">二维码</a>
+                    {{if .URLs.QRInstallPNGURL}}<a class="link-action" href="{{.URLs.QRInstallPNGURL}}" target="_blank" rel="noopener noreferrer">直装码</a>{{end}}
                     <form method="post" action="/admin/revoke/{{.Token}}" style="margin:0;" onsubmit="return confirm('确认撤销该发布并删除底层产物文件？');">
                       <input type="hidden" name="_csrf" value="{{$.CSRFToken}}">
                       <input type="hidden" name="return_app" value="{{$.AppFilter}}">

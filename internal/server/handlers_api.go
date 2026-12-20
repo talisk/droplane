@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,7 +13,6 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -23,6 +23,13 @@ import (
 	"github.com/talisk/droplane/internal/model"
 	"github.com/talisk/droplane/internal/signer"
 	"github.com/talisk/droplane/internal/store"
+)
+
+const (
+	maxMultipartParts          = 64
+	maxMultipartFieldBytes     = 64 << 10  // 64 KiB per non-file form field
+	maxMultipartTotalFieldSize = 256 << 10 // 256 KiB total across all non-file form fields
+	maxMultipartOverheadBytes  = 4 << 20   // 4 MiB framing + fields above MaxUploadBytes
 )
 
 type jsonCreateRequest struct {
@@ -52,8 +59,18 @@ type createGroupRequest struct {
 	Silent  bool     `json:"silent"`
 }
 
+func ownerScopeForRetention(p *tokenPrincipal) string {
+	if p == nil {
+		return ""
+	}
+	// Always partition automatic upload-triggered retention by the uploader's TokenID
+	// (including admin uploads) so publishing to an app never silently evicts another owner's releases.
+	return p.TokenID
+}
+
 func (s *Server) handleAPICreateRelease(w http.ResponseWriter, r *http.Request) {
-	if !s.isUploadToken(extractBearer(r)) {
+	principal, ok := s.authenticateAPI(r)
+	if !ok {
 		writeAPIError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
@@ -62,17 +79,17 @@ func (s *Server) handleAPICreateRelease(w http.ResponseWriter, r *http.Request) 
 	mediaType, _, _ := mime.ParseMediaType(ct)
 
 	if mediaType == "application/json" {
-		s.handleAPICreateJSON(w, r)
+		s.handleAPICreateJSON(w, r, principal)
 		return
 	}
 	if strings.HasPrefix(mediaType, "multipart/") {
-		s.handleAPICreateMultipart(w, r)
+		s.handleAPICreateMultipart(w, r, principal)
 		return
 	}
 	writeAPIError(w, http.StatusUnsupportedMediaType, "expected multipart/form-data or application/json")
 }
 
-func (s *Server) handleAPICreateJSON(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAPICreateJSON(w http.ResponseWriter, r *http.Request, principal *tokenPrincipal) {
 	var req jsonCreateRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid json payload")
@@ -82,13 +99,17 @@ func (s *Server) handleAPICreateJSON(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "json creation is only supported for ios-testflight; upload files with multipart/form-data")
 		return
 	}
-	if err := validateExternalURL(req.ExternalURL); err != nil {
+	if err := model.ValidateTestFlightURL(req.ExternalURL); err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	appSlug, err := model.NormalizeSlug(req.App)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !principal.AllowsApp(appSlug) {
+		writeAPIError(w, http.StatusForbidden, "token is not authorized for this app")
 		return
 	}
 	expiresAt, err := s.resolveExpiresAt(req.TTL)
@@ -112,6 +133,7 @@ func (s *Server) handleAPICreateJSON(w http.ResponseWriter, r *http.Request) {
 
 	rel := &model.Release{
 		Token:       token,
+		OwnerID:     principal.TokenID,
 		AppSlug:     appSlug,
 		AppName:     appName,
 		Kind:        model.KindIOSTestFlight,
@@ -134,7 +156,7 @@ func (s *Server) handleAPICreateJSON(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "failed to persist release")
 		return
 	}
-	s.enforcePerAppLimit(r.Context(), rel.AppSlug, rel.Kind)
+	s.enforcePerAppLimit(r.Context(), rel.AppSlug, rel.Kind, ownerScopeForRetention(principal))
 	resp := s.buildResponse(rel)
 	if !req.Silent {
 		s.dispatchNotification(resp)
@@ -142,7 +164,59 @@ func (s *Server) handleAPICreateJSON(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, resp)
 }
 
-func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request) {
+func (s *Server) acquireUploadSlot(ctx context.Context) (func(), bool) {
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case s.uploadSem <- struct{}{}:
+		return func() { <-s.uploadSem }, true
+	case <-ctx.Done():
+		return nil, false
+	case <-timer.C:
+		return nil, false
+	}
+}
+
+func writeQuotaError(w http.ResponseWriter, err error, exceededMsg string) {
+	if errors.Is(err, errQuotaUnavailable) {
+		writeAPIError(w, http.StatusServiceUnavailable, "storage quota check temporarily unavailable")
+		return
+	}
+	writeAPIError(w, http.StatusInsufficientStorage, exceededMsg)
+}
+
+func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request, principal *tokenPrincipal) {
+	releaseSlot, ok := s.acquireUploadSlot(r.Context())
+	if !ok {
+		w.Header().Set("Retry-After", "5")
+		writeAPIError(w, http.StatusServiceUnavailable, "server busy processing concurrent uploads; retry shortly")
+		return
+	}
+	defer releaseSlot()
+
+	maxBytes := s.cfg.MaxUploadBytes
+	if maxBytes <= 0 {
+		maxBytes = 512 << 20
+	}
+
+	// Enforce an overall HTTP body cap to bound framing and non-file parts.
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+maxMultipartOverheadBytes)
+
+	// Pre-reserve storage quota before accepting upload bytes to disk.
+	var initialReserve int64
+	if r.ContentLength > 0 {
+		initialReserve = r.ContentLength
+		if initialReserve > maxBytes {
+			initialReserve = maxBytes
+		}
+	}
+	qRes, qErr := s.reserveQuota(r.Context(), initialReserve)
+	if qErr != nil {
+		writeQuotaError(w, qErr, "storage quota exceeded; revoke old releases or run gc")
+		return
+	}
+	defer qRes.Release()
+
 	// Stream multipart parts directly to disk without buffering large binaries in RAM.
 	mr, err := r.MultipartReader()
 	if err != nil {
@@ -152,14 +226,17 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 
 	fields := make(map[string]string)
 	var (
-		tmpPath      string
-		origFileName string
-		uploadedSize int64
-		fileSHA256   string
+		tmpPath         string
+		origFileName    string
+		uploadedSize    int64
+		fileSHA256      string
+		partCount       int
+		totalFieldBytes int64
 	)
 	defer func() {
 		if tmpPath != "" {
 			_ = os.Remove(tmpPath)
+			qRes.UntrackTemp("tmp/" + filepath.Base(tmpPath))
 		}
 	}()
 
@@ -169,7 +246,18 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 			break
 		}
 		if err != nil {
-			writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("read multipart stream: %v", err))
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeAPIError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request exceeds max upload size (%s)", formatBytes(maxBytes)))
+				return
+			}
+			writeAPIError(w, http.StatusBadRequest, "invalid multipart stream")
+			return
+		}
+		partCount++
+		if partCount > maxMultipartParts {
+			_ = part.Close()
+			writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("too many multipart fields (max %d)", maxMultipartParts))
 			return
 		}
 
@@ -188,15 +276,32 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 				return
 			}
 			tmpPath = tmpFile.Name()
+			qRes.TrackTemp("tmp/" + filepath.Base(tmpPath))
 			hasher := sha256.New()
-			maxBytes := s.cfg.MaxUploadBytes
-			if maxBytes <= 0 {
-				maxBytes = 512 << 20
+			// Reserve storage quota incrementally BEFORE bytes reach disk so even unknown-length
+			// chunked / io.Pipe uploads cannot exceed MaxStorageBytes during streaming.
+			qWriter := &quotaStreamWriter{
+				ctx:       r.Context(),
+				qRes:      qRes,
+				chunkStep: 256 << 10,
 			}
-			n, copyErr := io.Copy(io.MultiWriter(tmpFile, hasher), io.LimitReader(part, maxBytes+1))
+			n, copyErr := io.Copy(io.MultiWriter(qWriter, tmpFile, hasher), io.LimitReader(part, maxBytes+1))
 			closeErr := tmpFile.Close()
 			_ = part.Close()
-			if copyErr != nil || closeErr != nil {
+			if copyErr != nil {
+				if errors.Is(copyErr, errQuotaExceeded) || errors.Is(copyErr, errQuotaUnavailable) {
+					writeQuotaError(w, copyErr, "storage quota exceeded; revoke old releases or run gc")
+					return
+				}
+				var maxErr *http.MaxBytesError
+				if errors.As(copyErr, &maxErr) {
+					writeAPIError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("artifact exceeds max upload size (%s)", formatBytes(maxBytes)))
+					return
+				}
+				writeAPIError(w, http.StatusInternalServerError, "failed while saving uploaded artifact")
+				return
+			}
+			if closeErr != nil {
 				writeAPIError(w, http.StatusInternalServerError, "failed while saving uploaded artifact")
 				return
 			}
@@ -207,10 +312,24 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 			uploadedSize = n
 			fileSHA256 = hex.EncodeToString(hasher.Sum(nil))
 		} else {
-			val, err := io.ReadAll(io.LimitReader(part, 64<<10))
+			val, err := io.ReadAll(io.LimitReader(part, maxMultipartFieldBytes+1))
 			_ = part.Close()
 			if err != nil {
+				var maxErr *http.MaxBytesError
+				if errors.As(err, &maxErr) {
+					writeAPIError(w, http.StatusRequestEntityTooLarge, "request exceeds maximum size")
+					return
+				}
 				writeAPIError(w, http.StatusBadRequest, "failed to read form field")
+				return
+			}
+			if int64(len(val)) > maxMultipartFieldBytes {
+				writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("form field %q exceeds size limit", name))
+				return
+			}
+			totalFieldBytes += int64(len(val))
+			if totalFieldBytes > maxMultipartTotalFieldSize {
+				writeAPIError(w, http.StatusRequestEntityTooLarge, "total form field metadata exceeds size limit")
 				return
 			}
 			fields[name] = strings.TrimSpace(string(val))
@@ -228,6 +347,10 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if !principal.AllowsApp(appSlug) {
+		writeAPIError(w, http.StatusForbidden, "token is not authorized for this app")
+		return
+	}
 	expiresAt, err := s.resolveExpiresAt(fields["ttl"])
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
@@ -236,7 +359,7 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 
 	if kind == model.KindIOSTestFlight {
 		extURL := fields["external_url"]
-		if err := validateExternalURL(extURL); err != nil {
+		if err := model.ValidateTestFlightURL(extURL); err != nil {
 			writeAPIError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -248,6 +371,7 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 		appName := firstNonEmpty(fields["app_name"], appSlug)
 		rel := &model.Release{
 			Token:       token,
+			OwnerID:     principal.TokenID,
 			AppSlug:     appSlug,
 			AppName:     appName,
 			Kind:        kind,
@@ -258,7 +382,7 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 			Notes:       fields["notes"],
 			CommitSHA:   fields["commit_sha"],
 			Branch:      fields["branch"],
-			ExternalURL: extURL,
+			ExternalURL: strings.TrimSpace(extURL),
 			Meta: model.ReleaseMeta{
 				SignType: "testflight",
 				TFStatus: fields["tf_status"],
@@ -270,7 +394,7 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 			writeAPIError(w, http.StatusInternalServerError, "failed to persist release")
 			return
 		}
-		s.enforcePerAppLimit(r.Context(), rel.AppSlug, rel.Kind)
+		s.enforcePerAppLimit(r.Context(), rel.AppSlug, rel.Kind, ownerScopeForRetention(principal))
 		resp := s.buildResponse(rel)
 		if fields["silent"] != "true" && fields["silent"] != "1" {
 			s.dispatchNotification(resp)
@@ -284,18 +408,10 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Enforce global storage quota before extracting or saving.
-	if s.cfg.MaxStorageBytes > 0 {
-		st, err := s.store.Stats(r.Context(), s.now())
-		if err == nil && st.TotalBytes+uploadedSize > s.cfg.MaxStorageBytes {
-			// Try reclaiming expired/revoked files once before rejecting.
-			_, _, _ = s.RunGC(r.Context())
-			st, _ = s.store.Stats(r.Context(), s.now())
-			if st.TotalBytes+uploadedSize > s.cfg.MaxStorageBytes {
-				writeAPIError(w, http.StatusInsufficientStorage, "storage quota exceeded; revoke old releases or run gc")
-				return
-			}
-		}
+	// Settle quota reservation to actual uploaded bytes before extraction/parsing.
+	if err := qRes.Adjust(r.Context(), uploadedSize); err != nil {
+		writeQuotaError(w, err, "storage quota exceeded; revoke old releases or run gc")
+		return
 	}
 
 	token, err := model.GenerateToken()
@@ -304,20 +420,33 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// Stage outside artifacts/ and register token as in-flight so concurrent GC never deletes it.
+	s.markInflight(token)
+	defer s.unmarkInflight(token)
+
+	stageDir := s.stagingDir(token)
 	artDir := s.artifactDir(token)
-	if err := os.MkdirAll(artDir, 0o750); err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "failed to create artifact directory")
+	qRes.TrackTemp("staging/" + token)
+	if err := os.MkdirAll(stageDir, 0o750); err != nil {
+		qRes.UntrackTemp("staging/" + token)
+		writeAPIError(w, http.StatusInternalServerError, "failed to create staging directory")
 		return
 	}
 	committed := false
+	movedToArt := false
 	defer func() {
 		if !committed {
-			_ = os.RemoveAll(artDir)
+			_ = os.RemoveAll(stageDir)
+			qRes.UntrackTemp("staging/" + token)
+			if movedToArt {
+				_ = os.RemoveAll(artDir)
+			}
 		}
 	}()
 
 	rel := &model.Release{
 		Token:       token,
+		OwnerID:     principal.TokenID,
 		AppSlug:     appSlug,
 		AppName:     firstNonEmpty(fields["app_name"], appSlug),
 		Kind:        kind,
@@ -337,18 +466,27 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 
 	switch kind {
 	case model.KindWeb:
-		webDir := filepath.Join(artDir, "web")
-		res, err := artifact.ExtractWebZip(tmpPath, webDir, s.cfg.MaxWebExtractSize, s.cfg.MaxWebFiles)
+		webDir := filepath.Join(stageDir, "web")
+		// Reserve extracted bytes incrementally BEFORE each chunk is written to disk,
+		// keeping uploadedSize + extractedSoFar within MaxStorageBytes throughout peak co-existence.
+		var extractedSoFar int64
+		res, err := artifact.ExtractWebZipWithBudget(tmpPath, webDir, s.cfg.MaxWebExtractSize, s.cfg.MaxWebFiles, func(delta int64) error {
+			extractedSoFar += delta
+			return qRes.Adjust(r.Context(), uploadedSize+extractedSoFar)
+		})
 		if err != nil {
+			if errors.Is(err, errQuotaExceeded) || errors.Is(err, errQuotaUnavailable) {
+				writeQuotaError(w, err, "extracted web bundle exceeds storage quota")
+				return
+			}
 			writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("invalid web bundle: %v", err))
 			return
 		}
-		if s.cfg.MaxStorageBytes > 0 {
-			st, _ := s.store.Stats(r.Context(), s.now())
-			if st.TotalBytes+res.TotalBytes > s.cfg.MaxStorageBytes {
-				writeAPIError(w, http.StatusInsufficientStorage, "extracted web bundle exceeds storage quota")
-				return
-			}
+		// Remove input zip now that extraction succeeded, then settle reservation to final extracted size.
+		if rmErr := os.Remove(tmpPath); rmErr == nil || os.IsNotExist(rmErr) {
+			qRes.UntrackTemp("tmp/" + filepath.Base(tmpPath))
+			tmpPath = ""
+			_ = qRes.Adjust(r.Context(), res.TotalBytes)
 		}
 		spaFallback := fields["spa_fallback"] != "false" && fields["spa_fallback"] != "0"
 		rel.FileName = firstNonEmpty(origFileName, "web.zip")
@@ -360,54 +498,220 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 	case model.KindAndroid:
 		apkInfo, err := artifact.ParseAPK(tmpPath)
 		if err != nil {
-			// Reject only if not even a valid APK zip with AndroidManifest.xml.
-			if apkInfo == nil {
-				writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("invalid apk: %v", err))
+			writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("invalid apk: %v", err))
+			return
+		}
+		if s.cfg.APKSignerBin != "" || s.cfg.APKRequireVerified || len(s.cfg.APKAllowedSignerSHA256) > 0 {
+			sigRes, sigErr := artifact.VerifyAPKWithApksigner(r.Context(), tmpPath, s.cfg.APKSignerBin, s.cfg.APKAllowedSignerSHA256)
+			if sigErr != nil {
+				if errors.Is(sigErr, artifact.ErrUntrustedAPKSigner) {
+					writeAPIError(w, http.StatusForbidden, "apk publisher certificate is not authorized")
+					return
+				}
+				writeAPIError(w, http.StatusBadRequest, "apk signature verification failed")
 				return
 			}
-		}
-		if apkInfo != nil {
-			if fields["app_name"] == "" && apkInfo.AppName != "" {
-				rel.AppName = apkInfo.AppName
+			apkInfo.SignVerified = true
+			if len(sigRes.Schemes) > 0 {
+				apkInfo.SignType = "verified (" + strings.Join(sigRes.Schemes, "+") + ")"
+			} else {
+				apkInfo.SignType = "verified"
 			}
-			rel.BundleID = firstNonEmpty(fields["bundle_id"], apkInfo.PackageName)
-			rel.Version = firstNonEmpty(fields["version"], apkInfo.VersionName)
-			rel.BuildNumber = firstNonEmpty(fields["build_number"], apkInfo.VersionCode)
-			rel.Meta.MinOSVersion = apkInfo.MinSDK
-			rel.Meta.TargetSDK = apkInfo.TargetSDK
-			rel.Meta.SignType = apkInfo.SignType
-			if len(apkInfo.IconPNG) > 0 {
-				if err := os.WriteFile(filepath.Join(artDir, "icon.png"), apkInfo.IconPNG, 0o640); err == nil {
-					rel.HasIcon = true
-				}
+			if len(s.cfg.APKAllowedSignerSHA256) > 0 {
+				apkInfo.SignDetail = "apksigner-verified-trusted:" + sigRes.SignerSHA256[:16]
+			} else {
+				apkInfo.SignDetail = "apksigner-verified:" + sigRes.SignerSHA256[:16]
+			}
+		}
+
+		if fields["app_name"] == "" && apkInfo.AppName != "" {
+			rel.AppName = apkInfo.AppName
+		}
+		// Always trust the actual parsed APK package name over caller-supplied bundle_id.
+		rel.BundleID = firstNonEmpty(apkInfo.PackageName, fields["bundle_id"])
+		rel.Version = firstNonEmpty(fields["version"], apkInfo.VersionName)
+		rel.BuildNumber = firstNonEmpty(fields["build_number"], apkInfo.VersionCode)
+		rel.Meta.MinOSVersion = apkInfo.MinSDK
+		rel.Meta.TargetSDK = apkInfo.TargetSDK
+		rel.Meta.SignType = apkInfo.SignType
+		rel.Meta.SignVerified = apkInfo.SignVerified
+		rel.Meta.SignDetail = apkInfo.SignDetail
+
+		var iconBytes int64
+		if len(apkInfo.IconPNG) > 0 {
+			iconBytes = int64(len(apkInfo.IconPNG))
+			if err := qRes.Adjust(r.Context(), uploadedSize+iconBytes); err != nil {
+				writeQuotaError(w, err, "storage quota exceeded; revoke old releases or run gc")
+				return
+			}
+			if err := os.WriteFile(filepath.Join(stageDir, "icon.png"), apkInfo.IconPNG, 0o640); err == nil {
+				rel.HasIcon = true
 			}
 		}
 		rel.FileName = ensureExt(firstNonEmpty(origFileName, appSlug+".apk"), ".apk", false)
-		if err := moveFile(tmpPath, filepath.Join(artDir, rel.FileName)); err != nil {
+		if err := moveFile(tmpPath, filepath.Join(stageDir, rel.FileName)); err != nil {
 			writeAPIError(w, http.StatusInternalServerError, "failed to store apk")
 			return
 		}
+		qRes.UntrackTemp("tmp/" + filepath.Base(tmpPath))
 		tmpPath = ""
 
 	case model.KindIOSAdHoc, model.KindIOSTrollStore:
 		workingIPA := tmpPath
-		// Optional server-side zsign re-signing for Ad-Hoc when explicitly requested and configured.
+		var (
+			resigned         bool
+			targetBundleID   string
+			serverProvSHA256 string
+		)
+		// Optional server-side zsign re-signing for Ad-Hoc requires dedicated signing authorization
+		// plus pre-resign & post-resign IPA validation and app/bundle/team/profile policy verification.
 		if kind == model.KindIOSAdHoc && (fields["resign"] == "true" || fields["resign"] == "1") {
+			if !principal.CanResign {
+				writeAPIError(w, http.StatusForbidden, "server-side resign requires admin or dedicated sign token")
+				return
+			}
 			if !s.cfg.ZSign.Enabled() {
 				writeAPIError(w, http.StatusBadRequest, "server-side zsign is not configured; sign locally or configure DROPLANE_ZSIGN_*")
 				return
 			}
-			resignedPath := tmpPath + ".resigned.ipa"
-			if err := signer.ResignWithZSign(r.Context(), s.cfg.ZSign, tmpPath, resignedPath); err != nil {
-				writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("server zsign failed: %v", err))
+			preInfo, preErr := artifact.ParseIPA(tmpPath)
+			if preErr != nil {
+				writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("invalid ipa before resign: %v", preErr))
 				return
 			}
-			defer os.Remove(resignedPath)
-			workingIPA = resignedPath
-			if sz, digest, err := fileSizeAndSHA256(workingIPA); err == nil {
-				rel.FileSize = sz
-				rel.SHA256 = digest
+			targetBundleID = firstNonEmpty(s.cfg.ZSign.BundleIDOverride, preInfo.BundleID)
+			if !s.cfg.ZSign.AllowsAppBundle(appSlug, preInfo.BundleID) || !s.cfg.ZSign.AllowsAppBundle(appSlug, targetBundleID) {
+				writeAPIError(w, http.StatusForbidden, "app or bundle_id is not authorized for server-side resigning")
+				return
 			}
+			if err := signer.ValidateBundleIDAgainstProfile(s.cfg.ZSign.ProvisionPath, targetBundleID, s.cfg.ZSign.AllowedTeamIDs...); err != nil {
+				writeAPIError(w, http.StatusForbidden, "ipa bundle_id or team does not match server provisioning profile")
+				return
+			}
+			_, provDigest, provErr := fileSizeAndSHA256(s.cfg.ZSign.ProvisionPath)
+			if provErr != nil {
+				writeAPIError(w, http.StatusInternalServerError, "server provisioning profile unreadable")
+				return
+			}
+			serverProvSHA256 = provDigest
+
+			// Measure exact uncompressed payload of inputIPA BEFORE spawning zsign so a compressed
+			// IPA ZIP bomb cannot burst past MaxStorageBytes inside zsign's temporary unpack directory.
+			maxUncompressedCap := maxBytes * 4
+			if maxUncompressedCap <= 0 || maxUncompressedCap > (2<<30) {
+				maxUncompressedCap = 2 << 30
+			}
+			if s.cfg.MaxStorageBytes > 0 && s.cfg.MaxStorageBytes < maxUncompressedCap {
+				maxUncompressedCap = s.cfg.MaxStorageBytes
+			}
+			uncompressedInput, _, measErr := artifact.MeasureIPAZipUncompressed(tmpPath, maxUncompressedCap)
+			if measErr != nil {
+				if errors.Is(measErr, artifact.ErrIPAUncompressedLimitExceeded) {
+					writeAPIError(w, http.StatusInsufficientStorage, "ipa uncompressed payload exceeds storage quota")
+					return
+				}
+				writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("invalid ipa archive before resign: %v", measErr))
+				return
+			}
+
+			// Pre-reserve peak co-existing disk occupancy (original IPA + unpacked input tree + hard-capped
+			// zsign output & PEM scratch) BEFORE launching external zsign so total disk usage stays strictly
+			// within MaxStorageBytes and MinFreeDiskBytes.
+			preferredOutputCap := uploadedSize + (4 << 20)
+			if preferredOutputCap > maxBytes {
+				preferredOutputCap = maxBytes
+			}
+			minOutputCap := uploadedSize
+			if minOutputCap < 64<<10 {
+				minOutputCap = 64 << 10
+			}
+			if minOutputCap > preferredOutputCap {
+				minOutputCap = preferredOutputCap
+			}
+			const (
+				preferredWorkOverhead = int64(256 << 10)
+				minWorkOverhead       = int64(16 << 10)
+			)
+			preferredTotal := uploadedSize + uncompressedInput + preferredOutputCap + preferredWorkOverhead
+			minRequiredTotal := uploadedSize + uncompressedInput + minOutputCap + minWorkOverhead
+			grantedTotal, grantErr := qRes.ReserveUpTo(r.Context(), preferredTotal, minRequiredTotal)
+			if grantErr != nil {
+				writeQuotaError(w, grantErr, "resigning ipa would exceed storage quota")
+				return
+			}
+			zsignTotalBudget := grantedTotal - uploadedSize
+			zsignOutputCap := zsignTotalBudget - uncompressedInput - minWorkOverhead
+			if zsignOutputCap > maxBytes {
+				zsignOutputCap = maxBytes
+			}
+			if zsignOutputCap < minOutputCap {
+				zsignOutputCap = minOutputCap
+			}
+
+			resignedPath := tmpPath + ".resigned.ipa"
+			qRes.TrackTemp("tmp/" + filepath.Base(resignedPath))
+			// Register cleanup BEFORE invoking zsign so partial output on failure is always removed.
+			defer func() {
+				if resignedPath != "" {
+					_ = os.Remove(resignedPath)
+					qRes.UntrackTemp("tmp/" + filepath.Base(resignedPath))
+				}
+			}()
+
+			zsignWorkDir, workErr := os.MkdirTemp(filepath.Join(s.cfg.DataDir, "tmp"), "zsign-*")
+			if workErr != nil {
+				writeAPIError(w, http.StatusInternalServerError, "failed to allocate signing workspace")
+				return
+			}
+			_ = os.Chmod(zsignWorkDir, 0o700)
+			qRes.TrackTemp("tmp/" + filepath.Base(zsignWorkDir))
+			defer func() {
+				_ = os.RemoveAll(zsignWorkDir)
+				qRes.UntrackTemp("tmp/" + filepath.Base(zsignWorkDir))
+			}()
+
+			runZCfg := s.cfg.ZSign
+			runZCfg.MaxOutputBytes = zsignOutputCap
+			runZCfg.MaxTotalWorkBytes = zsignTotalBudget
+			runZCfg.TempBaseDir = filepath.Join(s.cfg.DataDir, "tmp")
+			runZCfg.WorkDir = zsignWorkDir
+			if err := signer.ResignWithZSign(r.Context(), runZCfg, tmpPath, resignedPath); err != nil {
+				if errors.Is(err, signer.ErrZSignOutputLimitExceeded) {
+					log.Printf("droplane zsign audit: status=rejected_quota_exceeded principal=%s app=%s bundle_id=%s", principal.TokenID, appSlug, preInfo.BundleID)
+					writeAPIError(w, http.StatusInsufficientStorage, "resigned ipa exceeded storage quota limit")
+					return
+				}
+				log.Printf("droplane zsign audit: status=failed principal=%s app=%s bundle_id=%s", principal.TokenID, appSlug, preInfo.BundleID)
+				writeAPIError(w, http.StatusBadRequest, "server zsign failed")
+				return
+			}
+			// Remove signing work dir immediately once zsign finishes.
+			_ = os.RemoveAll(zsignWorkDir)
+			qRes.UntrackTemp("tmp/" + filepath.Base(zsignWorkDir))
+
+			sz, digest, statErr := fileSizeAndSHA256(resignedPath)
+			if statErr != nil {
+				writeAPIError(w, http.StatusInternalServerError, "failed to inspect resigned ipa")
+				return
+			}
+			if sz > maxBytes {
+				writeAPIError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("resigned ipa exceeds max upload size (%s)", formatBytes(maxBytes)))
+				return
+			}
+			if err := qRes.Adjust(r.Context(), uploadedSize+sz); err != nil {
+				writeQuotaError(w, err, "resigned ipa exceeds storage quota")
+				return
+			}
+			// Delete input IPA now that resigned output is complete, then settle reservation to resigned size.
+			if rmErr := os.Remove(tmpPath); rmErr == nil || os.IsNotExist(rmErr) {
+				qRes.UntrackTemp("tmp/" + filepath.Base(tmpPath))
+				tmpPath = ""
+				_ = qRes.Adjust(r.Context(), sz)
+			}
+			workingIPA = resignedPath
+			resigned = true
+			rel.FileSize = sz
+			rel.SHA256 = digest
 		}
 
 		ipaInfo, err := artifact.ParseIPA(workingIPA)
@@ -415,14 +719,71 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 			writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("invalid ipa/tipa: %v", err))
 			return
 		}
+		if resigned {
+			// Post-resign defense-in-depth: strictly verify output bundle ID equals the authorized target,
+			// output embeds the EXACT server provisioning profile and code signature, satisfies policy,
+			// AND cryptographically verify the Mach-O LC_CODE_SIGNATURE (CodeDirectory, signed entitlements
+			// per Apple QA1879, and CMS signature against the configured server signing certificate).
+			if ipaInfo.BundleID != targetBundleID {
+				log.Printf("droplane zsign audit: status=rejected_bundle_mismatch principal=%s app=%s want=%s got=%s", principal.TokenID, appSlug, targetBundleID, ipaInfo.BundleID)
+				writeAPIError(w, http.StatusForbidden, "resigned ipa bundle_id does not match authorized target")
+				return
+			}
+			if !ipaInfo.ProvisionValid || subtle.ConstantTimeCompare([]byte(ipaInfo.ProvisionSHA256), []byte(serverProvSHA256)) != 1 || !ipaInfo.HasCodeSignature {
+				log.Printf("droplane zsign audit: status=rejected_profile_mismatch principal=%s app=%s bundle_id=%s", principal.TokenID, appSlug, ipaInfo.BundleID)
+				writeAPIError(w, http.StatusForbidden, "resigned ipa does not contain expected server provisioning profile and signature")
+				return
+			}
+			if !s.cfg.ZSign.AllowsAppBundle(appSlug, ipaInfo.BundleID) {
+				writeAPIError(w, http.StatusForbidden, "resigned ipa bundle_id violates signing policy")
+				return
+			}
+			// Pre-reserve and track verification scratch workspace inside DataDir/tmp before running OpenSSL CMS verify.
+			grantedVerifyTotal, verifyGrantErr := qRes.ReserveUpTo(r.Context(), rel.FileSize+(2<<20), rel.FileSize+(64<<10))
+			if verifyGrantErr != nil {
+				writeQuotaError(w, verifyGrantErr, "verifying resigned ipa would exceed storage quota")
+				return
+			}
+			verifyBudget := grantedVerifyTotal - rel.FileSize
+			verifyWorkDir, vwErr := os.MkdirTemp(filepath.Join(s.cfg.DataDir, "tmp"), "csverify-*")
+			if vwErr != nil {
+				writeAPIError(w, http.StatusInternalServerError, "failed to allocate verification workspace")
+				return
+			}
+			_ = os.Chmod(verifyWorkDir, 0o700)
+			qRes.TrackTemp("tmp/" + filepath.Base(verifyWorkDir))
+			defer func() {
+				_ = os.RemoveAll(verifyWorkDir)
+				qRes.UntrackTemp("tmp/" + filepath.Base(verifyWorkDir))
+			}()
+
+			verifyZCfg := s.cfg.ZSign
+			verifyZCfg.TempBaseDir = filepath.Join(s.cfg.DataDir, "tmp")
+			verifyZCfg.WorkDir = verifyWorkDir
+			verifyZCfg.MaxVerifyWorkBytes = verifyBudget
+			if err := signer.VerifyResignedIPASignature(r.Context(), verifyZCfg, workingIPA, targetBundleID); err != nil {
+				log.Printf("droplane zsign audit: status=rejected_signature_invalid principal=%s app=%s bundle_id=%s", principal.TokenID, appSlug, ipaInfo.BundleID)
+				writeAPIError(w, http.StatusForbidden, "resigned ipa failed cryptographic code signature verification")
+				return
+			}
+			_ = os.RemoveAll(verifyWorkDir)
+			qRes.UntrackTemp("tmp/" + filepath.Base(verifyWorkDir))
+			_ = qRes.Adjust(r.Context(), rel.FileSize)
+			ipaInfo.SignVerified = true
+			ipaInfo.SignDetail = "server-resign-codesign-verified"
+			log.Printf("droplane zsign audit: status=ok principal=%s app=%s bundle_id=%s", principal.TokenID, appSlug, ipaInfo.BundleID)
+		}
 		if fields["app_name"] == "" && ipaInfo.AppName != "" {
 			rel.AppName = ipaInfo.AppName
 		}
-		rel.BundleID = firstNonEmpty(fields["bundle_id"], ipaInfo.BundleID)
+		// Always trust actual parsed IPA CFBundleIdentifier over caller-supplied bundle_id.
+		rel.BundleID = firstNonEmpty(ipaInfo.BundleID, fields["bundle_id"])
 		rel.Version = firstNonEmpty(fields["version"], ipaInfo.Version)
 		rel.BuildNumber = firstNonEmpty(fields["build_number"], ipaInfo.BuildNumber)
 		rel.Meta.MinOSVersion = ipaInfo.MinOSVersion
 		rel.Meta.SignType = ipaInfo.SignType
+		rel.Meta.SignVerified = ipaInfo.SignVerified
+		rel.Meta.SignDetail = ipaInfo.SignDetail
 		rel.Meta.TeamName = ipaInfo.TeamName
 		rel.Meta.ProfileName = ipaInfo.ProfileName
 		rel.Meta.ProvisionExpiresAt = ipaInfo.ProvisionExpiresAt
@@ -432,7 +793,11 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 			rel.Meta.SignType = "trollstore"
 		}
 		if len(ipaInfo.IconPNG) > 0 {
-			if err := os.WriteFile(filepath.Join(artDir, "icon.png"), ipaInfo.IconPNG, 0o640); err == nil {
+			if err := qRes.Adjust(r.Context(), rel.FileSize+int64(len(ipaInfo.IconPNG))); err != nil {
+				writeQuotaError(w, err, "storage quota exceeded; revoke old releases or run gc")
+				return
+			}
+			if err := os.WriteFile(filepath.Join(stageDir, "icon.png"), ipaInfo.IconPNG, 0o640); err == nil {
 				rel.HasIcon = true
 			}
 		}
@@ -442,21 +807,37 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 			defaultExt = ".tipa"
 		}
 		rel.FileName = ensureExt(firstNonEmpty(origFileName, appSlug+defaultExt), defaultExt, true)
-		if err := moveFile(workingIPA, filepath.Join(artDir, rel.FileName)); err != nil {
+		if err := moveFile(workingIPA, filepath.Join(stageDir, rel.FileName)); err != nil {
 			writeAPIError(w, http.StatusInternalServerError, "failed to store ipa")
 			return
 		}
+		qRes.UntrackTemp("tmp/" + filepath.Base(workingIPA))
 		if workingIPA == tmpPath {
 			tmpPath = ""
 		}
 	}
 
+	// Promote staged directory into artifacts/ atomically while token remains marked in-flight.
+	if err := os.Rename(stageDir, artDir); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to finalize artifact directory")
+		return
+	}
+	qRes.UntrackTemp("staging/" + token)
+	movedToArt = true
+
+	if s.beforeCommitHook != nil {
+		s.beforeCommitHook()
+	}
+
+	// Stamp CreatedAt at commit time so slower uploads are ordered by commit sequence rather than start time.
+	rel.CreatedAt = s.now()
 	if err := s.store.Create(r.Context(), rel); err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to save release record")
 		return
 	}
 	committed = true
-	s.enforcePerAppLimit(r.Context(), rel.AppSlug, rel.Kind)
+	qRes.Release()
+	s.enforcePerAppLimit(r.Context(), rel.AppSlug, rel.Kind, ownerScopeForRetention(principal))
 	resp := s.buildResponse(rel)
 	if fields["silent"] != "true" && fields["silent"] != "1" {
 		s.dispatchNotification(resp)
@@ -493,8 +874,8 @@ func (s *Server) handleAPIListReleases(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAPIGetRelease(w http.ResponseWriter, r *http.Request) {
-	if !s.isUploadToken(extractBearer(r)) {
-		writeAPIError(w, http.StatusUnauthorized, "unauthorized")
+	if !s.isAdminToken(extractBearer(r)) {
+		writeAPIError(w, http.StatusUnauthorized, "admin token required")
 		return
 	}
 	token, ok := model.NormalizeToken(r.PathValue("token"))
@@ -524,16 +905,35 @@ func (s *Server) handleAPIDeleteRelease(w http.ResponseWriter, r *http.Request) 
 		writeAPIError(w, http.StatusBadRequest, "invalid token")
 		return
 	}
-	if err := s.store.Revoke(r.Context(), token, s.now()); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
+	outcome := s.revokeRelease(r.Context(), token, s.now())
+	if !outcome.AccessRevoked {
+		if strings.Contains(outcome.DBError, store.ErrNotFound.Error()) {
 			writeAPIError(w, http.StatusNotFound, "release not found")
 			return
 		}
 		writeAPIError(w, http.StatusInternalServerError, "failed to revoke release")
 		return
 	}
-	_ = os.RemoveAll(s.artifactDir(token))
-	writeJSON(w, http.StatusOK, map[string]any{"token": token, "status": "revoked"})
+	status := "revoked"
+	if !outcome.FullyCleaned() {
+		status = "revoked_pending_cleanup"
+	}
+	resp := map[string]any{
+		"token":            token,
+		"status":           status,
+		"access_revoked":   outcome.AccessRevoked,
+		"files_deleted":    outcome.FilesDeleted,
+		"metadata_cleared": outcome.MetadataCleared,
+		"reclaimed_bytes":  outcome.ReclaimedBytes,
+	}
+	if outcome.FileError != "" {
+		if outcome.FilesDeleted {
+			resp["cleanup_error"] = "artifact files deleted but db size cleanup failed; retry via gc"
+		} else {
+			resp["cleanup_error"] = "artifact file removal failed; retry via gc"
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
@@ -550,15 +950,16 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 	apps, _ := s.store.ListAppSummaries(r.Context(), now)
 	storage := s.InspectStorage(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"stats":             st,
-		"apps":              apps,
-		"storage":           storage,
-		"max_storage_bytes": s.cfg.MaxStorageBytes,
-		"max_upload_bytes":  s.cfg.MaxUploadBytes,
-		"preview_domain":    s.cfg.PreviewDomain,
-		"zsign_enabled":     s.cfg.ZSign.Enabled(),
-		"version":           s.cfg.Version,
-		"commit":            s.cfg.Commit,
+		"stats":               st,
+		"apps":                apps,
+		"storage":             storage,
+		"max_storage_bytes":   s.cfg.MaxStorageBytes,
+		"min_free_disk_bytes": s.cfg.MinFreeDiskBytes,
+		"max_upload_bytes":    s.cfg.MaxUploadBytes,
+		"preview_domain":      s.cfg.PreviewDomain,
+		"zsign_enabled":       s.cfg.ZSign.Enabled(),
+		"version":             s.cfg.Version,
+		"commit":              s.cfg.Commit,
 	})
 }
 
@@ -597,17 +998,28 @@ func (s *Server) handleAPIPrune(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "keep must be between 1 and 100")
 		return
 	}
-	revoked, reclaimed, err := s.PruneOldReleases(r.Context(), strings.TrimSpace(req.App), req.Keep)
+	res, err := s.PruneOldReleases(r.Context(), strings.TrimSpace(req.App), req.Keep)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "prune failed")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"app":             strings.TrimSpace(req.App),
 		"keep":            req.Keep,
-		"revoked":         revoked,
-		"reclaimed_bytes": reclaimed,
-	})
+		"revoked":         res.Revoked,
+		"files_deleted":   res.FilesDeleted,
+		"reclaimed_bytes": res.ReclaimedBytes,
+	}
+	if len(res.FailedTokens) > 0 {
+		payload["failed_tokens"] = res.FailedTokens
+	}
+	if len(res.PendingCleanup) > 0 {
+		payload["pending_cleanup"] = res.PendingCleanup
+	}
+	if len(res.PendingMetadataCleanup) > 0 {
+		payload["pending_metadata_cleanup"] = res.PendingMetadataCleanup
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleAPIPurgeClosed(w http.ResponseWriter, r *http.Request) {
@@ -629,7 +1041,8 @@ func (s *Server) handleAPIPurgeClosed(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAPICreateGroup(w http.ResponseWriter, r *http.Request) {
-	if !s.isUploadToken(extractBearer(r)) {
+	principal, ok := s.authenticateAPI(r)
+	if !ok {
 		writeAPIError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
@@ -645,6 +1058,20 @@ func (s *Server) handleAPICreateGroup(w http.ResponseWriter, r *http.Request) {
 	if len(req.Tokens) > 20 {
 		writeAPIError(w, http.StatusBadRequest, "a group can contain at most 20 releases")
 		return
+	}
+
+	var requestedApp string
+	if strings.TrimSpace(req.App) != "" {
+		var err error
+		requestedApp, err = model.NormalizeSlug(req.App)
+		if err != nil {
+			writeAPIError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if !principal.AllowsApp(requestedApp) {
+			writeAPIError(w, http.StatusForbidden, "token is not authorized for this app")
+			return
+		}
 	}
 
 	now := s.now()
@@ -678,9 +1105,26 @@ func (s *Server) handleAPICreateGroup(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("release token %q is expired or revoked", tok))
 			return
 		}
+		// Enforce project and principal ownership boundaries on grouping.
+		if !principal.AllowsApp(rel.AppSlug) {
+			writeAPIError(w, http.StatusForbidden, "token is not authorized to reference one or more releases")
+			return
+		}
+		if principal.Role != "admin" && rel.OwnerID != principal.TokenID {
+			writeAPIError(w, http.StatusForbidden, "upload tokens can only group releases created by the same token")
+			return
+		}
 		if firstRel == nil {
 			firstRel = rel
+			if requestedApp != "" && rel.AppSlug != requestedApp {
+				writeAPIError(w, http.StatusBadRequest, "all releases in a group must belong to the same app")
+				return
+			}
+		} else if rel.AppSlug != firstRel.AppSlug {
+			writeAPIError(w, http.StatusBadRequest, "all releases in a group must belong to the same app")
+			return
 		}
+
 		if rel.ExpiresAt == nil {
 			hasNeverExp = true
 		} else if !hasNeverExp && (maxExpiresAt == nil || rel.ExpiresAt.After(*maxExpiresAt)) {
@@ -690,13 +1134,15 @@ func (s *Server) handleAPICreateGroup(w http.ResponseWriter, r *http.Request) {
 		cleanTokens = append(cleanTokens, tok)
 	}
 
-	appSlug, err := model.NormalizeSlug(firstNonEmpty(req.App, firstRel.AppSlug))
-	if err != nil {
-		writeAPIError(w, http.StatusBadRequest, err.Error())
-		return
+	appSlug := firstRel.AppSlug
+	if requestedApp != "" {
+		appSlug = requestedApp
 	}
 
-	var expiresAt *time.Time
+	var (
+		expiresAt *time.Time
+		err       error
+	)
 	if strings.TrimSpace(req.TTL) != "" {
 		expiresAt, err = s.resolveExpiresAt(req.TTL)
 		if err != nil {
@@ -714,6 +1160,7 @@ func (s *Server) handleAPICreateGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	grp := &model.ReleaseGroup{
 		Token:         groupToken,
+		OwnerID:       principal.TokenID,
 		AppSlug:       appSlug,
 		AppName:       firstNonEmpty(req.AppName, firstRel.AppName, appSlug),
 		Version:       firstNonEmpty(req.Version, firstRel.Version),
@@ -755,8 +1202,8 @@ func (s *Server) handleAPIListGroups(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAPIGetGroup(w http.ResponseWriter, r *http.Request) {
-	if !s.isUploadToken(extractBearer(r)) {
-		writeAPIError(w, http.StatusUnauthorized, "unauthorized")
+	if !s.isAdminToken(extractBearer(r)) {
+		writeAPIError(w, http.StatusUnauthorized, "admin token required")
 		return
 	}
 	token, ok := model.NormalizeToken(r.PathValue("token"))
@@ -773,7 +1220,8 @@ func (s *Server) handleAPIGetGroup(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "failed to query release group")
 		return
 	}
-	writeJSON(w, http.StatusOK, s.buildGroupResponse(r.Context(), grp, false))
+	includeClosed := r.URL.Query().Get("include_closed") == "1" || r.URL.Query().Get("include_closed") == "true"
+	writeJSON(w, http.StatusOK, s.buildGroupResponse(r.Context(), grp, !includeClosed))
 }
 
 func (s *Server) handleAPIDeleteGroup(w http.ResponseWriter, r *http.Request) {
@@ -787,7 +1235,7 @@ func (s *Server) handleAPIDeleteGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	revokeChildren := r.URL.Query().Get("revoke_releases") == "1" || r.URL.Query().Get("revoke_releases") == "true"
-	revokedChildren, reclaimed, err := s.RevokeGroupCascade(r.Context(), token, revokeChildren)
+	childRes, err := s.RevokeGroupCascade(r.Context(), token, revokeChildren)
 	if errors.Is(err, store.ErrNotFound) {
 		writeAPIError(w, http.StatusNotFound, "release group not found")
 		return
@@ -796,26 +1244,44 @@ func (s *Server) handleAPIDeleteGroup(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "failed to revoke release group")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"token":            token,
 		"status":           "revoked",
 		"revoked_releases": revokeChildren,
-		"revoked_count":    revokedChildren,
-		"reclaimed_bytes":  reclaimed,
-	})
+		"revoked_count":    childRes.Revoked,
+		"files_deleted":    childRes.FilesDeleted,
+		"reclaimed_bytes":  childRes.ReclaimedBytes,
+	}
+	if len(childRes.FailedTokens) > 0 {
+		payload["failed_tokens"] = childRes.FailedTokens
+	}
+	if len(childRes.PendingCleanup) > 0 {
+		payload["pending_cleanup"] = childRes.PendingCleanup
+	}
+	if len(childRes.PendingMetadataCleanup) > 0 {
+		payload["pending_metadata_cleanup"] = childRes.PendingMetadataCleanup
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
-func (s *Server) enforcePerAppLimit(ctx context.Context, appSlug string, kind model.Kind) {
+func (s *Server) enforcePerAppLimit(ctx context.Context, appSlug string, kind model.Kind, ownerID string) {
 	if s.cfg.MaxReleasesPerApp <= 0 {
 		return
 	}
-	overflow, err := s.store.ListOverflowByApp(ctx, appSlug, kind, s.cfg.MaxReleasesPerApp, s.now())
+	s.retentionMu.Lock()
+	defer s.retentionMu.Unlock()
+
+	overflow, err := s.store.ListOverflowByAppOwner(ctx, appSlug, kind, ownerID, s.cfg.MaxReleasesPerApp, s.now())
 	if err != nil {
+		log.Printf("droplane retention query error (app=%s kind=%s): %s", appSlug, kind, sanitizeErrorForLog(err, s.cfg.DataDir))
 		return
 	}
+	now := s.now()
 	for _, token := range overflow {
-		if err := s.store.Revoke(ctx, token, s.now()); err == nil {
-			_ = os.RemoveAll(s.artifactDir(token))
+		out := s.revokeRelease(ctx, token, now)
+		if !out.FullyCleaned() {
+			log.Printf("droplane retention warning (app=%s token=%s): revoked=%v deleted=%v metadata_cleared=%v db_err=%q file_err=%q",
+				appSlug, shortToken(token), out.AccessRevoked, out.FilesDeleted, out.MetadataCleared, out.DBError, out.FileError)
 		}
 	}
 }
@@ -848,7 +1314,7 @@ func (s *Server) dispatchNotification(resp model.ReleaseResponse) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := s.notifier.SendRelease(ctx, &resp); err != nil {
-			log.Printf("droplane notify error: %v", err)
+			log.Printf("droplane notify error (app=%s kind=%s): %v", resp.AppSlug, resp.Kind, err)
 		}
 	}()
 }
@@ -861,17 +1327,9 @@ func (s *Server) dispatchGroupNotification(resp model.ReleaseGroupResponse) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := s.notifier.SendGroup(ctx, &resp); err != nil {
-			log.Printf("droplane group notify error: %v", err)
+			log.Printf("droplane group notify error (app=%s): %v", resp.AppSlug, err)
 		}
 	}()
-}
-
-func validateExternalURL(raw string) error {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Scheme != "https" || u.Host == "" {
-		return fmt.Errorf("external_url must be a valid https URL")
-	}
-	return nil
 }
 
 func sanitizeFileName(raw string) string {

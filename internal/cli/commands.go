@@ -121,6 +121,10 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		Addr:              cfg.ListenAddr,
 		Handler:           srv,
 		ReadHeaderTimeout: 15 * time.Second,
+		ReadTimeout:       15 * time.Minute,
+		WriteTimeout:      15 * time.Minute,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -176,43 +180,42 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 
 	var (
-		serverURL       = gcfg.Server
-		token           = gcfg.Token
-		appSlug         = firstNonEmptyStr(pcfg.App, DetectAppSlug(cwd))
-		appName         = pcfg.AppName
-		version         = ""
-		buildNumber     = ""
-		bundleID        = ""
-		channel         = pcfg.Channel
-		notes           = ""
-		ttl             = firstNonEmptyStr(pcfg.TTL, gcfg.DefaultTTL)
-		iosMode         = firstNonEmptyStr(pcfg.IOS.DefaultMode, "adhoc")
-		teamID          = gcfg.IOS.TeamID
-		signIdentity    = gcfg.IOS.SigningIdentity
-		profilePath     = gcfg.IOS.AdHocProfile
-		entitlements    = pcfg.IOS.Entitlements
-		ascKeyID        = gcfg.IOS.ASCKeyID
-		ascIssuerID     = gcfg.IOS.ASCIssuerID
-		ascKeyPath      = gcfg.IOS.ASCKeyPath
-		tfURL           = pcfg.IOS.TestFlightURL
-		tfStatus        = "UPLOADED"
-		spaFallback     = true
-		forceResign     = false
-		resignRemote    = false
-		skipUploadASC   = false
-		dryRun          = false
-		silent          = false
-		qrOutPath       = ""
-		qrInstallPath   = ""
-		noQR            = false
-		jsonOut         = false
+		appSlug          = firstNonEmptyStr(pcfg.App, DetectAppSlug(cwd))
+		appName          = pcfg.AppName
+		version          = ""
+		buildNumber      = ""
+		bundleID         = ""
+		channel          = pcfg.Channel
+		notes            = ""
+		ttl              = firstNonEmptyStr(pcfg.TTL, gcfg.DefaultTTL)
+		iosMode          = firstNonEmptyStr(pcfg.IOS.DefaultMode, "adhoc")
+		teamID           = gcfg.IOS.TeamID
+		signIdentity     = gcfg.IOS.SigningIdentity
+		profilePath      = gcfg.IOS.AdHocProfile
+		entitlements     = pcfg.IOS.Entitlements
+		ascKeyID         = gcfg.IOS.ASCKeyID
+		ascIssuerID      = gcfg.IOS.ASCIssuerID
+		ascKeyPath       = gcfg.IOS.ASCKeyPath
+		tfURL            = pcfg.IOS.TestFlightURL
+		tfStatus         = "UPLOADED"
+		spaFallback      = true
+		allowProjectRoot = false
+		forceResign      = false
+		resignRemote     = false
+		skipUploadASC    = false
+		dryRun           = false
+		silent           = false
+		qrOutPath        = ""
+		qrInstallPath    = ""
+		noQR             = false
+		jsonOut          = false
 	)
 	if pcfg.Web.SPAFallback != nil {
 		spaFallback = *pcfg.Web.SPAFallback
 	}
 
-	var tokenFlag string
-	fs.StringVar(&serverURL, "server", serverURL, "Droplane server base URL")
+	var serverFlag, tokenFlag string
+	fs.StringVar(&serverFlag, "server", "", "Droplane server base URL (overrides config/env)")
 	fs.StringVar(&tokenFlag, "token", "", "Droplane upload/admin Bearer token (overrides config/env)")
 	fs.StringVar(&appSlug, "app", appSlug, "App slug")
 	fs.StringVar(&appName, "name", appName, "Display name override")
@@ -233,6 +236,7 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&tfURL, "tf-url", tfURL, "TestFlight invite/public URL (https://testflight.apple.com/join/...)")
 	fs.StringVar(&tfStatus, "tf-status", tfStatus, "TestFlight build status badge")
 	fs.BoolVar(&spaFallback, "spa", spaFallback, "Enable SPA index.html fallback for Web previews")
+	fs.BoolVar(&allowProjectRoot, "allow-project-root", false, "Explicitly allow packaging a Web directory that contains project root markers (.git, package.json, etc.)")
 	fs.BoolVar(&forceResign, "resign", forceResign, "Force local iOS re-signing / repackaging")
 	fs.BoolVar(&resignRemote, "resign-remote", resignRemote, "Request server-side zsign re-signing for iOS Ad-Hoc")
 	fs.BoolVar(&skipUploadASC, "skip-asc-upload", skipUploadASC, "Register TestFlight card without running xcrun altool")
@@ -246,16 +250,18 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(rest); err != nil {
 		return 2
 	}
-	if tokenFlag != "" {
-		token = strings.TrimSpace(tokenFlag)
-	}
 	if positionalPath == "" && fs.NArg() > 0 {
 		positionalPath = fs.Arg(0)
 	}
 
-	if !dryRun && (serverURL == "" || token == "") {
-		fmt.Fprintln(stderr, "error: --server and --token (or ~/.config/droplane/config.toml) are required")
-		return 1
+	var serverURL, token string
+	if !dryRun {
+		var resolveErr error
+		serverURL, token, resolveErr = ResolveServerAndToken(gcfg, serverFlag, tokenFlag)
+		if resolveErr != nil {
+			fmt.Fprintf(stderr, "error: %v\n", resolveErr)
+			return 1
+		}
 	}
 
 	ctx := context.Background()
@@ -282,35 +288,27 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 		}
 	}()
 
+	var webFiles []string
+
 	switch platform {
 	case "web":
 		params.Kind = model.KindWeb
 		params.SPAFallback = &spaFallback
 		src := firstNonEmptyStr(positionalPath, pcfg.Web.Dir, DetectWebDir(cwd))
 		if src == "" {
-			fmt.Fprintln(stderr, "error: no web directory or .zip specified/detected (pass path or build dist/ first)")
+			fmt.Fprintln(stderr, "error: no web build directory (e.g. dist/, build/, out/) or .zip specified/detected; pass an explicit build path")
 			return 1
 		}
-		fi, err := os.Stat(src)
+		filePath, files, sz, packedDir, err := prepareWebBundle(src, allowProjectRoot, &cleanups)
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
-		if fi.IsDir() {
-			tmpZip := filepath.Join(os.TempDir(), fmt.Sprintf("droplane-web-%d.zip", time.Now().UnixNano()))
-			count, sz, err := artifact.PackDirectoryToZip(src, tmpZip)
-			if err != nil {
-				fmt.Fprintf(stderr, "error packaging web dir: %v\n", err)
-				return 1
-			}
-			cleanups = append(cleanups, func() { _ = os.Remove(tmpZip) })
-			if !jsonOut {
-				fmt.Fprintf(stderr, "Packed %d static files from %s (%d bytes)\n", count, src, sz)
-			}
-			params.FilePath = tmpZip
-		} else {
-			params.FilePath = src
+		webFiles = files
+		if packedDir && !jsonOut {
+			fmt.Fprintf(stderr, "Packed %d static files from %s (%d bytes)\n", len(files), src, sz)
 		}
+		params.FilePath = filePath
 
 	case "android":
 		params.Kind = model.KindAndroid
@@ -403,7 +401,11 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 				fmt.Fprintln(stderr, "error: --tf-url (e.g. https://testflight.apple.com/join/XXXXXXXX) is required for TestFlight mode")
 				return 1
 			}
-			params.ExternalURL = tfURL
+			if err := model.ValidateTestFlightURL(tfURL); err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+			params.ExternalURL = strings.TrimSpace(tfURL)
 			params.TFStatus = tfStatus
 			if !skipUploadASC && src != "" {
 				prep, err := signer.UploadToTestFlight(ctx, src, iosOpts)
@@ -463,6 +465,9 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 			"artifact":     params.FilePath,
 			"external_url": params.ExternalURL,
 		}
+		if len(webFiles) > 0 {
+			summary["files"] = webFiles
+		}
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(summary)
@@ -480,7 +485,7 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 		pngBytes, err := artifact.GenerateQRPNG(res.URLs.LandingURL, 360)
 		if err != nil {
 			fmt.Fprintf(stderr, "warning: failed to generate QR png: %v\n", err)
-		} else if err := os.WriteFile(qrOutPath, pngBytes, 0o644); err != nil {
+		} else if err := writePrivateFileAtomic(qrOutPath, pngBytes); err != nil {
 			fmt.Fprintf(stderr, "warning: failed to write %s: %v\n", qrOutPath, err)
 		}
 	}
@@ -488,7 +493,7 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 		pngBytes, err := artifact.GenerateQRPNG(res.URLs.InstallURL, 360)
 		if err != nil {
 			fmt.Fprintf(stderr, "warning: failed to generate install QR png: %v\n", err)
-		} else if err := os.WriteFile(qrInstallPath, pngBytes, 0o644); err != nil {
+		} else if err := writePrivateFileAtomic(qrInstallPath, pngBytes); err != nil {
 			fmt.Fprintf(stderr, "warning: failed to write %s: %v\n", qrInstallPath, err)
 		}
 	}
@@ -552,16 +557,14 @@ func runList(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var (
-		serverURL     = gcfg.Server
-		token         = gcfg.Token
 		app           = ""
 		kind          = ""
 		includeClosed = false
 		limit         = 50
 		jsonOut       = false
 	)
-	var tokenFlag string
-	fs.StringVar(&serverURL, "server", serverURL, "Droplane server URL")
+	var serverFlag, tokenFlag string
+	fs.StringVar(&serverFlag, "server", "", "Droplane server URL (overrides config/env)")
 	fs.StringVar(&tokenFlag, "token", "", "Admin token (overrides config/env)")
 	fs.StringVar(&app, "app", "", "Filter by app slug")
 	fs.StringVar(&kind, "kind", "", "Filter by kind")
@@ -571,8 +574,10 @@ func runList(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if tokenFlag != "" {
-		token = strings.TrimSpace(tokenFlag)
+	serverURL, token, err := ResolveServerAndToken(gcfg, serverFlag, tokenFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
 	}
 
 	client := NewClient(strings.TrimRight(serverURL, "/"), token)
@@ -608,30 +613,43 @@ func runRevoke(args []string, stdout, stderr io.Writer) int {
 	}
 	fs := flag.NewFlagSet("revoke", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	var (
-		serverURL = gcfg.Server
-		token     = gcfg.Token
-	)
-	var tokenFlag string
-	fs.StringVar(&serverURL, "server", serverURL, "Droplane server URL")
+	var serverFlag, tokenFlag string
+	fs.StringVar(&serverFlag, "server", "", "Droplane server URL (overrides config/env)")
 	fs.StringVar(&tokenFlag, "token", "", "Admin token (overrides config/env)")
 	if err := fs.Parse(args); err != nil {
 		return 2
-	}
-	if tokenFlag != "" {
-		token = strings.TrimSpace(tokenFlag)
 	}
 	if fs.NArg() != 1 {
 		fmt.Fprintln(stderr, "usage: droplane revoke [--server ...] [--token ...] <release-token>")
 		return 2
 	}
-	relToken := fs.Arg(0)
-	client := NewClient(strings.TrimRight(serverURL, "/"), token)
-	if err := client.RevokeRelease(context.Background(), relToken); err != nil {
+	serverURL, token, err := ResolveServerAndToken(gcfg, serverFlag, tokenFlag)
+	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "Revoked release %s\n", relToken)
+	relToken := fs.Arg(0)
+	client := NewClient(strings.TrimRight(serverURL, "/"), token)
+	res, err := client.RevokeRelease(context.Background(), relToken)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if !res.FilesDeleted {
+		fmt.Fprintf(stdout, "Revoked access for release %s (files pending cleanup; run gc to reclaim disk)\n", relToken)
+		if res.CleanupError != "" {
+			fmt.Fprintf(stderr, "warning: %s\n", res.CleanupError)
+		}
+		return 3
+	}
+	if (res.MetadataCleared != nil && !*res.MetadataCleared) || res.CleanupError != "" {
+		fmt.Fprintf(stdout, "Revoked release %s (deleted files, reclaimed %d bytes; database space metadata pending gc cleanup)\n", relToken, res.ReclaimedBytes)
+		if res.CleanupError != "" {
+			fmt.Fprintf(stderr, "warning: %s\n", res.CleanupError)
+		}
+		return 3
+	}
+	fmt.Fprintf(stdout, "Revoked release %s (deleted files, reclaimed %d bytes)\n", relToken, res.ReclaimedBytes)
 	return 0
 }
 
@@ -643,18 +661,16 @@ func runStats(args []string, stdout, stderr io.Writer) int {
 	}
 	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	var (
-		serverURL = gcfg.Server
-		token     = gcfg.Token
-	)
-	var tokenFlag string
-	fs.StringVar(&serverURL, "server", serverURL, "Droplane server URL")
+	var serverFlag, tokenFlag string
+	fs.StringVar(&serverFlag, "server", "", "Droplane server URL (overrides config/env)")
 	fs.StringVar(&tokenFlag, "token", "", "Admin token (overrides config/env)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if tokenFlag != "" {
-		token = strings.TrimSpace(tokenFlag)
+	serverURL, token, err := ResolveServerAndToken(gcfg, serverFlag, tokenFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
 	}
 	client := NewClient(strings.TrimRight(serverURL, "/"), token)
 	st, err := client.Stats(context.Background())
@@ -780,6 +796,117 @@ ios:
 	return 0
 }
 
+func writePrivateFileAtomic(targetPath string, data []byte) error {
+	if li, err := os.Lstat(targetPath); err == nil {
+		if li.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to overwrite symlink %q", targetPath)
+		}
+		if li.IsDir() {
+			return fmt.Errorf("target path %q is a directory", targetPath)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".droplane-qr-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	success := false
+	defer func() {
+		if !success {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return err
+	}
+	success = true
+	return nil
+}
+
+func prepareWebBundle(src string, allowProjectRoot bool, cleanups *[]func()) (filePath string, files []string, packedBytes int64, packedDir bool, err error) {
+	li, err := os.Lstat(src)
+	if err != nil {
+		return "", nil, 0, false, err
+	}
+	if li.Mode()&os.ModeSymlink != 0 {
+		return "", nil, 0, false, fmt.Errorf("refusing symlink web bundle source %q", src)
+	}
+	tmpDir, err := os.MkdirTemp("", "droplane-web-*")
+	if err != nil {
+		return "", nil, 0, false, fmt.Errorf("allocate private temp dir: %w", err)
+	}
+	// Register cleanup BEFORE packing/snapshotting so failed or interrupted runs never leave temp files behind.
+	*cleanups = append(*cleanups, func() { _ = os.RemoveAll(tmpDir) })
+
+	if li.IsDir() {
+		if !allowProjectRoot && IsLikelyProjectRoot(src) {
+			return "", nil, 0, false, fmt.Errorf("refusing to package project root %q (found repository/manifest files); pass a build output directory (e.g. ./dist) or --allow-project-root", src)
+		}
+		tmpZip := filepath.Join(tmpDir, "bundle.zip")
+		packedFiles, sz, err := artifact.PackDirectoryToZipWithManifest(src, tmpZip)
+		if err != nil {
+			return "", nil, 0, false, fmt.Errorf("packaging web dir: %w", err)
+		}
+		return tmpZip, packedFiles, sz, true, nil
+	}
+
+	if !li.Mode().IsRegular() {
+		return "", nil, 0, false, fmt.Errorf("web bundle %q must be a regular file or directory", src)
+	}
+	// Snapshot pre-built .zip into private 0700 temp dir BEFORE inspecting so inspection and upload
+	// operate on the exact same immutable file (eliminating TOCTOU between InspectWebZip and upload).
+	in, err := os.Open(src)
+	if err != nil {
+		return "", nil, 0, false, err
+	}
+	inStat, statErr := in.Stat()
+	if statErr != nil || !inStat.Mode().IsRegular() {
+		_ = in.Close()
+		return "", nil, 0, false, fmt.Errorf("web bundle %q is not a regular file", src)
+	}
+	snapZip := filepath.Join(tmpDir, "snapshot.zip")
+	out, err := os.OpenFile(snapZip, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		_ = in.Close()
+		return "", nil, 0, false, err
+	}
+	copied, copyErr := io.Copy(out, in)
+	closeOutErr := out.Close()
+	_ = in.Close()
+	if copyErr != nil {
+		return "", nil, 0, false, copyErr
+	}
+	if closeOutErr != nil {
+		return "", nil, 0, false, closeOutErr
+	}
+
+	insp, err := artifact.InspectWebZip(snapZip)
+	if err != nil {
+		return "", nil, 0, false, err
+	}
+	if len(insp.SensitivePaths) > 0 {
+		return "", nil, 0, false, fmt.Errorf("refusing web zip containing sensitive files: %s", strings.Join(insp.SensitivePaths, ", "))
+	}
+	return snapZip, insp.Files, copied, false, nil
+}
+
 func firstNonEmptyStr(vals ...string) string {
 	for _, v := range vals {
 		if s := strings.TrimSpace(v); s != "" {
@@ -806,42 +933,41 @@ func runPublishBundle(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 
 	var (
-		serverURL     = gcfg.Server
-		token         = gcfg.Token
-		appSlug       = firstNonEmptyStr(pcfg.App, DetectAppSlug(cwd))
-		appName       = pcfg.AppName
-		version       = ""
-		buildNumber   = ""
-		channel       = pcfg.Channel
-		notes         = ""
-		ttl           = firstNonEmptyStr(pcfg.TTL, gcfg.DefaultTTL)
-		webPath       = ""
-		androidPath   = ""
-		iosAdHocPath  = ""
-		iosTrollPath  = ""
-		iosTFPath     = ""
-		tfURL         = pcfg.IOS.TestFlightURL
-		skipUploadASC = false
-		spaFallback   = true
-		resignRemote  = false
-		teamID        = gcfg.IOS.TeamID
-		signIdentity  = gcfg.IOS.SigningIdentity
-		profilePath   = gcfg.IOS.AdHocProfile
-		entitlements  = pcfg.IOS.Entitlements
-		ascKeyID      = gcfg.IOS.ASCKeyID
-		ascIssuerID   = gcfg.IOS.ASCIssuerID
-		ascKeyPath    = gcfg.IOS.ASCKeyPath
-		qrOutPath     = ""
-		qrIOSOutPath  = ""
-		noQR          = false
-		jsonOut       = false
+		appSlug          = firstNonEmptyStr(pcfg.App, DetectAppSlug(cwd))
+		appName          = pcfg.AppName
+		version          = ""
+		buildNumber      = ""
+		channel          = pcfg.Channel
+		notes            = ""
+		ttl              = firstNonEmptyStr(pcfg.TTL, gcfg.DefaultTTL)
+		webPath          = ""
+		androidPath      = ""
+		iosAdHocPath     = ""
+		iosTrollPath     = ""
+		iosTFPath        = ""
+		tfURL            = pcfg.IOS.TestFlightURL
+		skipUploadASC    = false
+		spaFallback      = true
+		allowProjectRoot = false
+		resignRemote     = false
+		teamID           = gcfg.IOS.TeamID
+		signIdentity     = gcfg.IOS.SigningIdentity
+		profilePath      = gcfg.IOS.AdHocProfile
+		entitlements     = pcfg.IOS.Entitlements
+		ascKeyID         = gcfg.IOS.ASCKeyID
+		ascIssuerID      = gcfg.IOS.ASCIssuerID
+		ascKeyPath       = gcfg.IOS.ASCKeyPath
+		qrOutPath        = ""
+		qrIOSOutPath     = ""
+		noQR             = false
+		jsonOut          = false
 	)
 	if pcfg.Web.SPAFallback != nil {
 		spaFallback = *pcfg.Web.SPAFallback
 	}
 
-	var tokenFlag string
-	fs.StringVar(&serverURL, "server", serverURL, "Droplane server base URL")
+	var serverFlag, tokenFlag string
+	fs.StringVar(&serverFlag, "server", "", "Droplane server base URL (overrides config/env)")
 	fs.StringVar(&tokenFlag, "token", "", "Droplane upload/admin Bearer token (overrides config/env)")
 	fs.StringVar(&appSlug, "app", appSlug, "App slug")
 	fs.StringVar(&appName, "name", appName, "Display name override")
@@ -858,6 +984,7 @@ func runPublishBundle(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&tfURL, "ios-testflight-url", tfURL, "TestFlight invite/public URL (https://testflight.apple.com/join/...)")
 	fs.BoolVar(&skipUploadASC, "skip-asc-upload", false, "Register TestFlight link without running xcrun altool")
 	fs.BoolVar(&spaFallback, "spa", spaFallback, "Enable SPA fallback for Web preview")
+	fs.BoolVar(&allowProjectRoot, "allow-project-root", false, "Explicitly allow packaging a Web directory that contains project root markers")
 	fs.BoolVar(&resignRemote, "resign-remote", false, "Request server-side zsign re-signing for iOS Ad-Hoc")
 	fs.StringVar(&teamID, "team-id", teamID, "Apple Developer Team ID")
 	fs.StringVar(&signIdentity, "sign-identity", signIdentity, "macOS codesign identity")
@@ -874,11 +1001,9 @@ func runPublishBundle(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if tokenFlag != "" {
-		token = strings.TrimSpace(tokenFlag)
-	}
-	if serverURL == "" || token == "" {
-		fmt.Fprintln(stderr, "error: --server and --token (or ~/.config/droplane/config.toml) are required")
+	serverURL, token, err := ResolveServerAndToken(gcfg, serverFlag, tokenFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 
@@ -886,6 +1011,12 @@ func runPublishBundle(args []string, stdout, stderr io.Writer) int {
 	if webPath == "" && androidPath == "" && iosAdHocPath == "" && iosTrollPath == "" && !hasTF {
 		fmt.Fprintln(stderr, "error: specify at least one artifact flag (--web, --android, --ios-adhoc, --ios-trollstore, or --ios-testflight-url)")
 		return 2
+	}
+	if hasTF {
+		if err := model.ValidateTestFlightURL(tfURL); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
 	}
 
 	ctx := context.Background()
@@ -1032,22 +1163,12 @@ func runPublishBundle(args []string, stdout, stderr io.Writer) int {
 	if webPath != "" {
 		p := baseParams(model.KindWeb)
 		p.SPAFallback = &spaFallback
-		fi, err := os.Stat(webPath)
+		bundlePath, _, _, _, err := prepareWebBundle(webPath, allowProjectRoot, &cleanups)
 		if err != nil {
 			fmt.Fprintf(stderr, "web artifact error: %v\n", err)
 			return 1
 		}
-		if fi.IsDir() {
-			tmpZip := filepath.Join(os.TempDir(), fmt.Sprintf("droplane-web-%d.zip", time.Now().UnixNano()))
-			if _, _, err := artifact.PackDirectoryToZip(webPath, tmpZip); err != nil {
-				fmt.Fprintf(stderr, "error packaging web dir: %v\n", err)
-				return 1
-			}
-			cleanups = append(cleanups, func() { _ = os.Remove(tmpZip) })
-			p.FilePath = tmpZip
-		} else {
-			p.FilePath = webPath
-		}
+		p.FilePath = bundlePath
 		res, err := client.CreateRelease(ctx, p)
 		if err != nil {
 			fmt.Fprintf(stderr, "publish web failed: %v\n", err)
@@ -1070,13 +1191,19 @@ func runPublishBundle(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if qrOutPath != "" {
-		if pngBytes, err := artifact.GenerateQRPNG(grp.URLs.GroupURL, 360); err == nil {
-			_ = os.WriteFile(qrOutPath, pngBytes, 0o644)
+		pngBytes, err := artifact.GenerateQRPNG(grp.URLs.GroupURL, 360)
+		if err != nil {
+			fmt.Fprintf(stderr, "warning: failed to generate hub QR png: %v\n", err)
+		} else if err := writePrivateFileAtomic(qrOutPath, pngBytes); err != nil {
+			fmt.Fprintf(stderr, "warning: failed to write %s: %v\n", qrOutPath, err)
 		}
 	}
 	if qrIOSOutPath != "" && iosDirectURL != "" {
-		if pngBytes, err := artifact.GenerateQRPNG(iosDirectURL, 360); err == nil {
-			_ = os.WriteFile(qrIOSOutPath, pngBytes, 0o644)
+		pngBytes, err := artifact.GenerateQRPNG(iosDirectURL, 360)
+		if err != nil {
+			fmt.Fprintf(stderr, "warning: failed to generate iOS QR png: %v\n", err)
+		} else if err := writePrivateFileAtomic(qrIOSOutPath, pngBytes); err != nil {
+			fmt.Fprintf(stderr, "warning: failed to write %s: %v\n", qrIOSOutPath, err)
 		}
 	}
 
@@ -1124,8 +1251,6 @@ func runGroup(args []string, stdout, stderr io.Writer) int {
 		fs := flag.NewFlagSet("group create", flag.ContinueOnError)
 		fs.SetOutput(stderr)
 		var (
-			serverURL = gcfg.Server
-			token     = gcfg.Token
 			appSlug   = ""
 			appName   = ""
 			version   = ""
@@ -1135,8 +1260,8 @@ func runGroup(args []string, stdout, stderr io.Writer) int {
 			qrOutPath = ""
 			jsonOut   = false
 		)
-		var tokenFlag string
-		fs.StringVar(&serverURL, "server", serverURL, "Droplane server URL")
+		var serverFlag, tokenFlag string
+		fs.StringVar(&serverFlag, "server", "", "Droplane server URL (overrides config/env)")
 		fs.StringVar(&tokenFlag, "token", "", "Upload or admin token (overrides config/env)")
 		fs.StringVar(&appSlug, "app", "", "App slug")
 		fs.StringVar(&appName, "name", "", "Display name")
@@ -1149,9 +1274,6 @@ func runGroup(args []string, stdout, stderr io.Writer) int {
 		if err := fs.Parse(args[1:]); err != nil {
 			return 2
 		}
-		if tokenFlag != "" {
-			token = strings.TrimSpace(tokenFlag)
-		}
 		var tokens []string
 		for _, part := range strings.Split(tokensCSV, ",") {
 			if t := strings.TrimSpace(part); t != "" {
@@ -1162,6 +1284,11 @@ func runGroup(args []string, stdout, stderr io.Writer) int {
 		if len(tokens) == 0 {
 			fmt.Fprintln(stderr, "usage: droplane group create --tokens <tok1,tok2,...> [--app ...] [--json]")
 			return 2
+		}
+		serverURL, token, err := ResolveServerAndToken(gcfg, serverFlag, tokenFlag)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
 		}
 		client := NewClient(strings.TrimRight(serverURL, "/"), token)
 		grp, err := client.CreateGroup(context.Background(), CreateGroupParams{
@@ -1177,8 +1304,11 @@ func runGroup(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		if qrOutPath != "" {
-			if pngBytes, err := artifact.GenerateQRPNG(grp.URLs.GroupURL, 360); err == nil {
-				_ = os.WriteFile(qrOutPath, pngBytes, 0o644)
+			pngBytes, err := artifact.GenerateQRPNG(grp.URLs.GroupURL, 360)
+			if err != nil {
+				fmt.Fprintf(stderr, "warning: failed to generate hub QR png: %v\n", err)
+			} else if err := writePrivateFileAtomic(qrOutPath, pngBytes); err != nil {
+				fmt.Fprintf(stderr, "warning: failed to write %s: %v\n", qrOutPath, err)
 			}
 		}
 		if jsonOut {
@@ -1194,30 +1324,46 @@ func runGroup(args []string, stdout, stderr io.Writer) int {
 		fs := flag.NewFlagSet("group revoke", flag.ContinueOnError)
 		fs.SetOutput(stderr)
 		var (
-			serverURL      = gcfg.Server
-			token          = gcfg.Token
 			revokeReleases = false
 		)
-		var tokenFlag string
-		fs.StringVar(&serverURL, "server", serverURL, "Droplane server URL")
+		var serverFlag, tokenFlag string
+		fs.StringVar(&serverFlag, "server", "", "Droplane server URL (overrides config/env)")
 		fs.StringVar(&tokenFlag, "token", "", "Admin token (overrides config/env)")
 		fs.BoolVar(&revokeReleases, "revoke-releases", false, "Also revoke and delete all child releases in this group")
 		if err := fs.Parse(args[1:]); err != nil {
 			return 2
 		}
-		if tokenFlag != "" {
-			token = strings.TrimSpace(tokenFlag)
-		}
 		if fs.NArg() != 1 {
 			fmt.Fprintln(stderr, "usage: droplane group revoke [--revoke-releases] <group-token>")
 			return 2
 		}
-		client := NewClient(strings.TrimRight(serverURL, "/"), token)
-		if err := client.RevokeGroup(context.Background(), fs.Arg(0), revokeReleases); err != nil {
+		serverURL, token, err := ResolveServerAndToken(gcfg, serverFlag, tokenFlag)
+		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
-		fmt.Fprintf(stdout, "Revoked release group %s\n", fs.Arg(0))
+		client := NewClient(strings.TrimRight(serverURL, "/"), token)
+		res, err := client.RevokeGroup(context.Background(), fs.Arg(0), revokeReleases)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		if len(res.FailedTokens) > 0 || len(res.PendingCleanup) > 0 || len(res.PendingMetadataCleanup) > 0 {
+			fmt.Fprintf(stdout, "Revoked release group %s with partial cascade failures (revoked=%d files_deleted=%d reclaimed=%d bytes)\n",
+				fs.Arg(0), res.RevokedCount, res.FilesDeleted, res.ReclaimedBytes)
+			if len(res.FailedTokens) > 0 {
+				fmt.Fprintf(stderr, "warning: failed to revoke child tokens: %s\n", strings.Join(res.FailedTokens, ", "))
+			}
+			if len(res.PendingCleanup) > 0 {
+				fmt.Fprintf(stderr, "warning: pending disk cleanup for child tokens: %s\n", strings.Join(res.PendingCleanup, ", "))
+			}
+			if len(res.PendingMetadataCleanup) > 0 {
+				fmt.Fprintf(stderr, "warning: files deleted but db space metadata pending gc cleanup for child tokens: %s\n", strings.Join(res.PendingMetadataCleanup, ", "))
+			}
+			return 3
+		}
+		fmt.Fprintf(stdout, "Revoked release group %s (revoked=%d files_deleted=%d reclaimed=%d bytes)\n",
+			fs.Arg(0), res.RevokedCount, res.FilesDeleted, res.ReclaimedBytes)
 		return 0
 
 	default:

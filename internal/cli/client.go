@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/talisk/droplane/internal/model"
@@ -23,15 +24,44 @@ type Client struct {
 	HTTP    *http.Client
 }
 
-// NewClient constructs a Droplane API client.
+// NewClient constructs a Droplane API client that blocks cross-origin and protocol-downgrade redirects.
 func NewClient(baseURL, token string) *Client {
+	cleanBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	return &Client{
-		BaseURL: baseURL,
+		BaseURL: cleanBase,
 		Token:   token,
 		HTTP: &http.Client{
 			Timeout: 15 * time.Minute, // allow large IPA/APK uploads over WAN
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 5 {
+					return fmt.Errorf("too many redirects")
+				}
+				prev := via[len(via)-1]
+				if strings.EqualFold(prev.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+					return fmt.Errorf("refusing https to http redirect")
+				}
+				prevOrig, err1 := CanonicalOrigin(prev.URL.String())
+				nextOrig, err2 := CanonicalOrigin(req.URL.String())
+				if err1 != nil || err2 != nil || prevOrig != nextOrig {
+					return fmt.Errorf("refusing redirect to unauthorized origin")
+				}
+				return nil
+			},
 		},
 	}
+}
+
+func (c *Client) validateAuthenticatedRequest() error {
+	if err := ValidateClientServerURL(c.BaseURL); err != nil {
+		return err
+	}
+	if strings.TrimSpace(c.Token) == "" {
+		return fmt.Errorf("missing authentication token")
+	}
+	if isPlaceholderToken(c.Token) {
+		return fmt.Errorf("refusing placeholder authentication token")
+	}
+	return nil
 }
 
 // UploadParams holds metadata and optional file path for publishing a release.
@@ -68,6 +98,9 @@ type CreateGroupParams struct {
 
 // CreateRelease streams the artifact and metadata to POST /api/v1/releases.
 func (c *Client) CreateRelease(ctx context.Context, p UploadParams) (*model.ReleaseResponse, error) {
+	if err := c.validateAuthenticatedRequest(); err != nil {
+		return nil, err
+	}
 	if p.Kind == model.KindIOSTestFlight && p.FilePath == "" {
 		payload := map[string]any{
 			"app":          p.App,
@@ -193,6 +226,9 @@ func (c *Client) doReleaseRequest(req *http.Request) (*model.ReleaseResponse, er
 
 // ListReleases fetches recent releases via GET /api/v1/releases.
 func (c *Client) ListReleases(ctx context.Context, app, kind string, includeClosed bool, limit int) ([]model.ReleaseResponse, error) {
+	if err := c.validateAuthenticatedRequest(); err != nil {
+		return nil, err
+	}
 	q := url.Values{}
 	if app != "" {
 		q.Set("app", app)
@@ -233,27 +269,61 @@ func (c *Client) ListReleases(ctx context.Context, app, kind string, includeClos
 	return payload.Releases, nil
 }
 
-// RevokeRelease revokes a release token via DELETE /api/v1/releases/{token}.
-func (c *Client) RevokeRelease(ctx context.Context, token string) error {
+// RevokeReleaseResult captures truthful access-revocation, file-deletion, and DB-metadata status from DELETE /api/v1/releases/{token}.
+type RevokeReleaseResult struct {
+	Token           string `json:"token"`
+	Status          string `json:"status"`
+	AccessRevoked   bool   `json:"access_revoked"`
+	FilesDeleted    bool   `json:"files_deleted"`
+	MetadataCleared *bool  `json:"metadata_cleared,omitempty"`
+	ReclaimedBytes  int64  `json:"reclaimed_bytes"`
+	CleanupError    string `json:"cleanup_error,omitempty"`
+}
+
+// RevokeGroupResult captures truthful group revocation and cascade cleanup results from DELETE /api/v1/groups/{token}.
+type RevokeGroupResult struct {
+	Token                  string   `json:"token"`
+	Status                 string   `json:"status"`
+	RevokedReleases        bool     `json:"revoked_releases"`
+	RevokedCount           int      `json:"revoked_count"`
+	FilesDeleted           int      `json:"files_deleted"`
+	ReclaimedBytes         int64    `json:"reclaimed_bytes"`
+	FailedTokens           []string `json:"failed_tokens,omitempty"`
+	PendingCleanup         []string `json:"pending_cleanup,omitempty"`
+	PendingMetadataCleanup []string `json:"pending_metadata_cleanup,omitempty"`
+}
+
+// RevokeRelease revokes a release token via DELETE /api/v1/releases/{token} and returns truthful cleanup details.
+func (c *Client) RevokeRelease(ctx context.Context, token string) (*RevokeReleaseResult, error) {
+	if err := c.validateAuthenticatedRequest(); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.BaseURL+"/api/v1/releases/"+url.PathEscape(token), nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.Token)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return fmt.Errorf("revoke HTTP %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("revoke HTTP %d: %s", resp.StatusCode, string(body))
 	}
-	return nil
+	var out RevokeReleaseResult
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("decode revoke response: %w", err)
+	}
+	return &out, nil
 }
 
 // Health checks GET /healthz.
 func (c *Client) Health(ctx context.Context) error {
+	if err := ValidateClientServerURL(c.BaseURL); err != nil {
+		return err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/healthz", nil)
 	if err != nil {
 		return err
@@ -271,6 +341,9 @@ func (c *Client) Health(ctx context.Context) error {
 
 // Stats queries GET /api/v1/stats.
 func (c *Client) Stats(ctx context.Context) (map[string]any, error) {
+	if err := c.validateAuthenticatedRequest(); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/api/v1/stats", nil)
 	if err != nil {
 		return nil, err
@@ -294,6 +367,9 @@ func (c *Client) Stats(ctx context.Context) (map[string]any, error) {
 
 // CreateGroup registers a multi-platform ReleaseGroup via POST /api/v1/groups.
 func (c *Client) CreateGroup(ctx context.Context, p CreateGroupParams) (*model.ReleaseGroupResponse, error) {
+	if err := c.validateAuthenticatedRequest(); err != nil {
+		return nil, err
+	}
 	raw, err := json.Marshal(p)
 	if err != nil {
 		return nil, err
@@ -328,24 +404,31 @@ func (c *Client) CreateGroup(ctx context.Context, p CreateGroupParams) (*model.R
 }
 
 // RevokeGroup revokes a release group (and optionally all child releases) via DELETE /api/v1/groups/{token}.
-func (c *Client) RevokeGroup(ctx context.Context, token string, revokeReleases bool) error {
+func (c *Client) RevokeGroup(ctx context.Context, token string, revokeReleases bool) (*RevokeGroupResult, error) {
+	if err := c.validateAuthenticatedRequest(); err != nil {
+		return nil, err
+	}
 	endpoint := c.BaseURL + "/api/v1/groups/" + url.PathEscape(token)
 	if revokeReleases {
 		endpoint += "?revoke_releases=1"
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.Token)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return fmt.Errorf("revoke group HTTP %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("revoke group HTTP %d: %s", resp.StatusCode, string(body))
 	}
-	return nil
+	var out RevokeGroupResult
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("decode revoke group response: %w", err)
+	}
+	return &out, nil
 }

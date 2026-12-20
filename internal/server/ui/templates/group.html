@@ -81,6 +81,15 @@
               {{if .Release.Version}}
                 <span class="badge">v{{.Release.Version}}{{if .Release.BuildNumber}} ({{.Release.BuildNumber}}){{end}}</span>
               {{end}}
+              {{if and .IsAndroid .Release.Meta.SignType}}
+                {{if .Release.Meta.SignVerified}}
+                  <span class="badge">{{template "ico-shield-check"}}{{if hasPrefix .Release.Meta.SignDetail "apksigner-verified-trusted:"}}已验签·受信任发布者{{else}}已验签{{end}}</span>
+                {{else if ne .Release.Meta.SignType "unsigned"}}
+                  <span class="badge">未验签</span>
+                {{else}}
+                  <span class="badge">未签名</span>
+                {{end}}
+              {{end}}
               {{if gt .Release.FileSize 0}}
                 <span class="mono muted num">{{formatBytes .Release.FileSize}}</span>
               {{end}}
@@ -111,7 +120,9 @@
               <a class="btn btn-primary" data-role="primary-btn" href="{{.InstallHref}}">{{template "ico-install"}}<span>一键安装到 iPhone (iTunes OTA)</span></a>
               <a class="btn btn-secondary" href="{{.URLs.DownloadURL}}">{{template "ico-download"}}<span>下载原始 IPA</span></a>
             {{else if .IsTF}}
-              <a class="btn btn-primary" data-role="primary-btn" href="{{.InstallHref}}" target="_blank" rel="noopener noreferrer">{{template "ico-external"}}<span>在 TestFlight 中打开安装</span></a>
+              {{if .URLs.InstallURL}}
+                <a class="btn btn-primary" data-role="primary-btn" href="{{.InstallHref}}" target="_blank" rel="noopener noreferrer">{{template "ico-external"}}<span>在 TestFlight 中打开安装</span></a>
+              {{end}}
             {{else if .IsTroll}}
               <a class="btn btn-primary" data-role="primary-btn" href="{{.InstallHref}}">{{template "ico-install"}}<span>在 TrollStore 中一键安装</span></a>
               <a class="btn btn-secondary" href="{{.URLs.DownloadURL}}">{{template "ico-download"}}<span>下载 .tipa（共享至 TrollStore 导入）</span></a>

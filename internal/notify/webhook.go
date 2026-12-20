@@ -3,9 +3,13 @@ package notify
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -19,15 +23,79 @@ type Client struct {
 	HTTP       *http.Client
 }
 
+func (c *Client) httpClient() *http.Client {
+	var base http.Client
+	if c.HTTP != nil {
+		base = *c.HTTP
+	} else {
+		base = http.Client{Timeout: 8 * time.Second}
+	}
+	// Never follow HTTP redirects on notification POST requests so release links,
+	// Bark device keys, and webhook payloads cannot be redirected to a second origin.
+	base.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return fmt.Errorf("refusing redirect on notification request")
+	}
+	return &base
+}
+
+// sanitizeNotifyError strips all URL paths, query parameters, userinfo, and secret keys
+// from network/request errors so notification logs never expose Bark device keys or webhook tokens.
+func sanitizeNotifyError(channel, rawURL string, err error) error {
+	if err == nil {
+		return nil
+	}
+	target := safeTargetOrigin(rawURL)
+	category := classifyNetError(err)
+	return fmt.Errorf("%s notification to %s failed (%s)", channel, target, category)
+}
+
+func safeTargetOrigin(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "<invalid-target>"
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+}
+
+func classifyNetError(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		err = urlErr.Err
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "dns_error"
+	}
+	var tlsErr tls.RecordHeaderError
+	if errors.As(err, &tlsErr) {
+		return "tls_error"
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return "network_" + opErr.Op
+	}
+	return "transport_error"
+}
+
 // SendRelease posts a non-fatal notification for a newly published release.
 func (c *Client) SendRelease(ctx context.Context, rel *model.ReleaseResponse) error {
 	if c == nil || (c.WebhookURL == "" && c.BarkURL == "") {
 		return nil
 	}
-	httpClient := c.HTTP
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 8 * time.Second}
-	}
+	httpClient := c.httpClient()
 
 	var firstErr error
 	if c.WebhookURL != "" {
@@ -38,16 +106,16 @@ func (c *Client) SendRelease(ctx context.Context, rel *model.ReleaseResponse) er
 		body, _ := json.Marshal(payload)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.WebhookURL, bytes.NewReader(body))
 		if err != nil {
-			firstErr = err
+			firstErr = sanitizeNotifyError("webhook", c.WebhookURL, err)
 		} else {
 			req.Header.Set("Content-Type", "application/json")
 			resp, err := httpClient.Do(req)
 			if err != nil {
-				firstErr = err
+				firstErr = sanitizeNotifyError("webhook", c.WebhookURL, err)
 			} else {
 				_ = resp.Body.Close()
 				if resp.StatusCode >= 300 {
-					firstErr = fmt.Errorf("webhook returned HTTP %d", resp.StatusCode)
+					firstErr = fmt.Errorf("webhook notification to %s returned HTTP %d", safeTargetOrigin(c.WebhookURL), resp.StatusCode)
 				}
 			}
 		}
@@ -81,16 +149,16 @@ func (c *Client) SendRelease(ctx context.Context, rel *model.ReleaseResponse) er
 		body, _ := json.Marshal(barkPayload)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.BarkURL, "/"), bytes.NewReader(body))
 		if err != nil && firstErr == nil {
-			firstErr = err
+			firstErr = sanitizeNotifyError("bark", c.BarkURL, err)
 		} else if err == nil {
 			req.Header.Set("Content-Type", "application/json")
 			resp, err := httpClient.Do(req)
 			if err != nil && firstErr == nil {
-				firstErr = err
+				firstErr = sanitizeNotifyError("bark", c.BarkURL, err)
 			} else if err == nil {
 				_ = resp.Body.Close()
 				if resp.StatusCode >= 300 && firstErr == nil {
-					firstErr = fmt.Errorf("bark returned HTTP %d", resp.StatusCode)
+					firstErr = fmt.Errorf("bark notification to %s returned HTTP %d", safeTargetOrigin(c.BarkURL), resp.StatusCode)
 				}
 			}
 		}
@@ -103,10 +171,7 @@ func (c *Client) SendGroup(ctx context.Context, grp *model.ReleaseGroupResponse)
 	if c == nil || (c.WebhookURL == "" && c.BarkURL == "") {
 		return nil
 	}
-	httpClient := c.HTTP
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 8 * time.Second}
-	}
+	httpClient := c.httpClient()
 
 	var firstErr error
 	if c.WebhookURL != "" {
@@ -117,16 +182,16 @@ func (c *Client) SendGroup(ctx context.Context, grp *model.ReleaseGroupResponse)
 		body, _ := json.Marshal(payload)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.WebhookURL, bytes.NewReader(body))
 		if err != nil {
-			firstErr = err
+			firstErr = sanitizeNotifyError("webhook", c.WebhookURL, err)
 		} else {
 			req.Header.Set("Content-Type", "application/json")
 			resp, err := httpClient.Do(req)
 			if err != nil {
-				firstErr = err
+				firstErr = sanitizeNotifyError("webhook", c.WebhookURL, err)
 			} else {
 				_ = resp.Body.Close()
 				if resp.StatusCode >= 300 {
-					firstErr = fmt.Errorf("webhook returned HTTP %d", resp.StatusCode)
+					firstErr = fmt.Errorf("webhook notification to %s returned HTTP %d", safeTargetOrigin(c.WebhookURL), resp.StatusCode)
 				}
 			}
 		}
@@ -167,16 +232,16 @@ func (c *Client) SendGroup(ctx context.Context, grp *model.ReleaseGroupResponse)
 		body, _ := json.Marshal(barkPayload)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.BarkURL, "/"), bytes.NewReader(body))
 		if err != nil && firstErr == nil {
-			firstErr = err
+			firstErr = sanitizeNotifyError("bark", c.BarkURL, err)
 		} else if err == nil {
 			req.Header.Set("Content-Type", "application/json")
 			resp, err := httpClient.Do(req)
 			if err != nil && firstErr == nil {
-				firstErr = err
+				firstErr = sanitizeNotifyError("bark", c.BarkURL, err)
 			} else if err == nil {
 				_ = resp.Body.Close()
 				if resp.StatusCode >= 300 && firstErr == nil {
-					firstErr = fmt.Errorf("bark returned HTTP %d", resp.StatusCode)
+					firstErr = fmt.Errorf("bark notification to %s returned HTTP %d", safeTargetOrigin(c.BarkURL), resp.StatusCode)
 				}
 			}
 		}

@@ -14,10 +14,18 @@ import (
 	"github.com/talisk/droplane/internal/store"
 )
 
+const singleDomainWebPreviewSandboxCSP = "sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox"
+
 func setPublicPrivacyHeaders(w http.ResponseWriter) {
 	w.Header().Set("X-Robots-Tag", "noindex, nofollow, noarchive")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+}
+
+func setPublicNoStoreHeaders(w http.ResponseWriter) {
+	setPublicPrivacyHeaders(w)
+	w.Header().Set("Cache-Control", "no-store, max-age=0")
+	w.Header().Set("Pragma", "no-cache")
 }
 
 func (s *Server) lookupActiveRelease(w http.ResponseWriter, r *http.Request, rawToken string, renderHTML bool) (*model.Release, bool) {
@@ -36,7 +44,7 @@ func (s *Server) lookupActiveRelease(w http.ResponseWriter, r *http.Request, raw
 		return nil, false
 	}
 	if !rel.IsActive(s.now()) {
-		setPublicPrivacyHeaders(w)
+		setPublicNoStoreHeaders(w)
 		if renderHTML {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusGone)
@@ -87,7 +95,7 @@ func (s *Server) handleLanding(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	setPublicPrivacyHeaders(w)
+	setPublicNoStoreHeaders(w)
 	urls := model.BuildURLs(rel, s.cfg.BaseURL, s.cfg.PreviewDomain)
 	qrSVG, _ := artifact.GenerateQRSVG(urls.LandingURL)
 	var qrInstallSVG string
@@ -128,7 +136,6 @@ func (s *Server) handleLanding(w http.ResponseWriter, r *http.Request) {
 		"IsTF":           rel.Kind == model.KindIOSTestFlight,
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
 	_ = s.tmpl.ExecuteTemplate(w, "landing.html", data)
 }
 
@@ -149,7 +156,7 @@ func (s *Server) lookupActiveGroup(w http.ResponseWriter, r *http.Request, rawTo
 	}
 	now := s.now()
 	if !grp.IsActive(now) {
-		setPublicPrivacyHeaders(w)
+		setPublicNoStoreHeaders(w)
 		if renderHTML {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusGone)
@@ -171,7 +178,7 @@ func (s *Server) lookupActiveGroup(w http.ResponseWriter, r *http.Request, rawTo
 		items = append(items, s.makeReleaseView(rel, true))
 	}
 	if len(items) == 0 {
-		setPublicPrivacyHeaders(w)
+		setPublicNoStoreHeaders(w)
 		if renderHTML {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusGone)
@@ -191,7 +198,7 @@ func (s *Server) handleGroupLanding(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	setPublicPrivacyHeaders(w)
+	setPublicNoStoreHeaders(w)
 	gURLs := model.BuildGroupURLs(grp.Token, s.cfg.BaseURL)
 	groupQRSVG, _ := artifact.GenerateQRSVG(gURLs.GroupURL)
 
@@ -211,7 +218,6 @@ func (s *Server) handleGroupLanding(w http.ResponseWriter, r *http.Request) {
 		"Items":      items,
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
 	_ = s.tmpl.ExecuteTemplate(w, "group.html", data)
 }
 
@@ -234,8 +240,7 @@ func (s *Server) handleGroupQR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := model.BuildGroupURLs(grp.Token, s.cfg.BaseURL).GroupURL
-	setPublicPrivacyHeaders(w)
-	w.Header().Set("Cache-Control", "private, max-age=300")
+	setPublicNoStoreHeaders(w)
 	if ext == "svg" {
 		svg, err := artifact.GenerateQRSVG(target)
 		if err != nil {
@@ -277,7 +282,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	setPublicPrivacyHeaders(w)
+	setPublicNoStoreHeaders(w)
 	w.Header().Set("Content-Type", contentTypeForArtifact(rel.FileName))
 	w.Header().Set("Content-Disposition", `attachment; filename="`+rel.FileName+`"`)
 
@@ -310,9 +315,8 @@ func (s *Server) handleManifest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 		return
 	}
-	setPublicPrivacyHeaders(w)
+	setPublicNoStoreHeaders(w)
 	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write(data)
 }
 
@@ -337,12 +341,15 @@ func (s *Server) handleQR(w http.ResponseWriter, r *http.Request) {
 	}
 	urls := model.BuildURLs(rel, s.cfg.BaseURL, s.cfg.PreviewDomain)
 	target := urls.LandingURL
-	if r.URL.Query().Get("target") == "install" && urls.InstallURL != "" {
+	if r.URL.Query().Get("target") == "install" {
+		if urls.InstallURL == "" {
+			http.NotFound(w, r)
+			return
+		}
 		target = urls.InstallURL
 	}
 
-	setPublicPrivacyHeaders(w)
-	w.Header().Set("Cache-Control", "private, max-age=300")
+	setPublicNoStoreHeaders(w)
 	if ext == "svg" {
 		svg, err := artifact.GenerateQRSVG(target)
 		if err != nil {
@@ -383,28 +390,41 @@ func (s *Server) handleIcon(w http.ResponseWriter, r *http.Request) {
 			raw = normalized
 		}
 	}
-	setPublicPrivacyHeaders(w)
+	setPublicNoStoreHeaders(w)
 	w.Header().Set("Content-Type", "image/png")
-	w.Header().Set("Cache-Control", "public, max-age=86400")
 	_, _ = w.Write(raw)
 }
 
 func (s *Server) handleWebPathRedirect(w http.ResponseWriter, r *http.Request) {
+	// When an isolated PreviewDomain is configured, NEVER serve or expose /w/{token} on the primary origin.
+	if s.cfg.PreviewDomain != "" {
+		setPublicNoStoreHeaders(w)
+		http.NotFound(w, r)
+		return
+	}
 	token, ok := model.NormalizeToken(r.PathValue("token"))
 	if !ok {
 		http.NotFound(w, r)
 		return
 	}
+	setPublicNoStoreHeaders(w)
 	http.Redirect(w, r, "/w/"+token+"/", http.StatusMovedPermanently)
 }
 
 func (s *Server) handleWebPath(w http.ResponseWriter, r *http.Request) {
+	// When an isolated PreviewDomain is configured, refuse all main-origin /w/{token}/* preview requests
+	// so uploaded scripts can never execute same-origin with /admin.
+	if s.cfg.PreviewDomain != "" {
+		setPublicNoStoreHeaders(w)
+		http.NotFound(w, r)
+		return
+	}
 	token := r.PathValue("token")
 	rest := "/" + strings.TrimLeft(r.PathValue("rest"), "/")
-	s.serveWebPreview(w, r, token, rest)
+	s.serveWebPreview(w, r, token, rest, false)
 }
 
-func (s *Server) serveWebPreview(w http.ResponseWriter, r *http.Request, rawToken, reqPath string) {
+func (s *Server) serveWebPreview(w http.ResponseWriter, r *http.Request, rawToken, reqPath string, isIsolatedSubdomain bool) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -419,11 +439,12 @@ func (s *Server) serveWebPreview(w http.ResponseWriter, r *http.Request, rawToke
 	}
 
 	webRoot := filepath.Join(s.artifactDir(rel.Token), "web")
-	absRoot, err := filepath.Abs(webRoot)
+	root, err := os.OpenRoot(webRoot)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
+	defer root.Close()
 
 	cleaned := path.Clean("/" + reqPath)
 	relPath := strings.TrimPrefix(cleaned, "/")
@@ -431,34 +452,47 @@ func (s *Server) serveWebPreview(w http.ResponseWriter, r *http.Request, rawToke
 		relPath = firstNonEmpty(rel.Meta.WebEntryFile, "index.html")
 	}
 
-	candidate := filepath.Join(absRoot, filepath.FromSlash(relPath))
-	if !isWithinDir(absRoot, candidate) {
-		http.NotFound(w, r)
-		return
+	setPublicNoStoreHeaders(w)
+	if !isIsolatedSubdomain {
+		// In single-domain mode (no wildcard PreviewDomain), sandbox uploaded content into an opaque
+		// origin so scripts cannot read /admin pages or submit authenticated admin forms.
+		w.Header().Set("Content-Security-Policy", singleDomainWebPreviewSandboxCSP)
 	}
 
-	setPublicPrivacyHeaders(w)
-	if fi, err := os.Stat(candidate); err == nil {
-		if fi.IsDir() {
-			idx := filepath.Join(candidate, "index.html")
-			if idxInfo, err := os.Stat(idx); err == nil && !idxInfo.IsDir() {
-				http.ServeFile(w, r, idx)
-				return
-			}
-		} else {
-			http.ServeFile(w, r, candidate)
-			return
+	serveFromRoot := func(target string) bool {
+		cleanTarget := strings.TrimPrefix(path.Clean("/"+target), "/")
+		if cleanTarget == "" || cleanTarget == "." || strings.HasPrefix(cleanTarget, "..") {
+			return false
 		}
+		fi, err := root.Stat(cleanTarget)
+		if err != nil {
+			return false
+		}
+		if fi.IsDir() {
+			cleanTarget = path.Join(cleanTarget, "index.html")
+			fi, err = root.Stat(cleanTarget)
+			if err != nil || fi.IsDir() {
+				return false
+			}
+		}
+		f, err := root.Open(cleanTarget)
+		if err != nil {
+			return false
+		}
+		defer f.Close()
+		http.ServeContent(w, r, path.Base(cleanTarget), fi.ModTime(), f)
+		return true
+	}
+
+	if serveFromRoot(relPath) {
+		return
 	}
 
 	// SPA fallback for client-side routes (e.g. /dashboard, /settings/profile).
 	if rel.Meta.SPAFallback && !hasStaticAssetExt(relPath) {
-		entry := filepath.Join(absRoot, filepath.FromSlash(firstNonEmpty(rel.Meta.WebEntryFile, "index.html")))
-		if isWithinDir(absRoot, entry) {
-			if fi, err := os.Stat(entry); err == nil && !fi.IsDir() {
-				http.ServeFile(w, r, entry)
-				return
-			}
+		entry := firstNonEmpty(rel.Meta.WebEntryFile, "index.html")
+		if serveFromRoot(entry) {
+			return
 		}
 	}
 	http.NotFound(w, r)

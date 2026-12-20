@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -44,8 +43,10 @@ type adminRuntimeInfo struct {
 	WebhookEnabled    bool
 	ZSignEnabled      bool
 	OIDCEnabled       bool
+	OIDCOnly          bool
 	OIDCLabel         string
 	UploadTokenCount  int
+	SignTokenCount    int
 }
 
 func (s *Server) buildRuntimeInfo() adminRuntimeInfo {
@@ -80,8 +81,10 @@ func (s *Server) buildRuntimeInfo() adminRuntimeInfo {
 		WebhookEnabled:    s.cfg.WebhookURL != "",
 		ZSignEnabled:      s.cfg.ZSign.Enabled(),
 		OIDCEnabled:       s.oidc != nil,
+		OIDCOnly:          s.isOIDCOnly(),
 		OIDCLabel:         oidcLabel,
 		UploadTokenCount:  len(s.cfg.UploadTokens),
+		SignTokenCount:    len(s.cfg.SignTokens),
 	}
 }
 
@@ -92,13 +95,21 @@ func (s *Server) handleAdminIndex(w http.ResponseWriter, r *http.Request) {
 	sess, authed := s.currentAdminSession(r)
 	if !authed {
 		errMsg := r.URL.Query().Get("err")
-		if s.oidc != nil && s.cfg.OIDC.AutoRedirect && errMsg == "" && r.URL.Query().Get("local") != "1" {
+		oidcOnly := s.isOIDCOnly()
+		if oidcOnly && errMsg == "" {
+			http.Redirect(w, r, "/admin/auth/oidc/login", http.StatusFound)
+			return
+		}
+		if !oidcOnly && s.oidc != nil && s.cfg.OIDC.AutoRedirect && errMsg == "" && r.URL.Query().Get("local") != "1" {
 			http.Redirect(w, r, "/admin/auth/oidc/login", http.StatusFound)
 			return
 		}
 		acc, accErr := s.store.GetAdminAccount(ctx)
-		hasLocal := accErr == nil && acc != nil
-		tokenLoginAllowed, _ := s.isTokenLoginAllowed(ctx)
+		hasLocal := !oidcOnly && accErr == nil && acc != nil
+		tokenLoginAllowed := false
+		if !oidcOnly {
+			tokenLoginAllowed, _ = s.isTokenLoginAllowed(ctx)
+		}
 		_ = s.tmpl.ExecuteTemplate(w, "admin.html", map[string]any{
 			"Authenticated":     false,
 			"Error":             errMsg,
@@ -106,6 +117,7 @@ func (s *Server) handleAdminIndex(w http.ResponseWriter, r *http.Request) {
 			"LocalTOTPEnabled":  hasLocal && acc.TOTPEnabled,
 			"TokenLoginAllowed": tokenLoginAllowed,
 			"OIDCEnabled":       s.oidc != nil,
+			"OIDCOnly":          oidcOnly,
 			"OIDCLabel":         s.cfg.OIDC.Label(),
 		})
 		return
@@ -208,10 +220,19 @@ func (s *Server) handleAdminIndex(w http.ResponseWriter, r *http.Request) {
 		"PreviewDomain":   s.cfg.PreviewDomain,
 		"ZSignEnabled":    s.cfg.ZSign.Enabled(),
 		"Notice":          r.URL.Query().Get("msg"),
+		"Error":           r.URL.Query().Get("err"),
 	})
 }
 
 func adminRedirectURL(r *http.Request, msg string) string {
+	return adminRedirectURLWithParam(r, "msg", msg)
+}
+
+func adminRedirectErrURL(r *http.Request, errMsg string) string {
+	return adminRedirectURLWithParam(r, "err", errMsg)
+}
+
+func adminRedirectURLWithParam(r *http.Request, key, val string) string {
 	vals := url.Values{}
 	if app := strings.TrimSpace(r.FormValue("return_app")); app != "" {
 		vals.Set("app", app)
@@ -225,8 +246,8 @@ func adminRedirectURL(r *http.Request, msg string) string {
 	if r.FormValue("return_all") == "1" {
 		vals.Set("all", "1")
 	}
-	if msg != "" {
-		vals.Set("msg", msg)
+	if val != "" {
+		vals.Set(key, val)
 	}
 	if encoded := vals.Encode(); encoded != "" {
 		return "/admin?" + encoded
@@ -240,16 +261,23 @@ func (s *Server) handleAdminRevoke(w http.ResponseWriter, r *http.Request) {
 	}
 	token, ok := model.NormalizeToken(r.PathValue("token"))
 	if !ok {
-		http.Redirect(w, r, adminRedirectURL(r, "无效的产物 Token"), http.StatusSeeOther)
+		http.Redirect(w, r, adminRedirectErrURL(r, "无效的产物 Token"), http.StatusSeeOther)
 		return
 	}
-	var reclaimed int64
-	if err := s.store.Revoke(r.Context(), token, s.now()); err == nil {
-		dir := s.artifactDir(token)
-		reclaimed = dirSize(dir)
-		_ = os.RemoveAll(dir)
+	outcome := s.revokeRelease(r.Context(), token, s.now())
+	if !outcome.AccessRevoked {
+		http.Redirect(w, r, adminRedirectErrURL(r, "撤销产物失败：数据库更新未成功，公开链接可能仍有效"), http.StatusSeeOther)
+		return
 	}
-	http.Redirect(w, r, adminRedirectURL(r, fmt.Sprintf("已撤销产物并清理文件（释放 %s）", formatBytes(reclaimed))), http.StatusSeeOther)
+	if !outcome.FilesDeleted {
+		http.Redirect(w, r, adminRedirectErrURL(r, "已撤销公开访问，但磁盘文件删除失败（实际释放 0 B），请稍后执行磁盘 GC 重试"), http.StatusSeeOther)
+		return
+	}
+	if !outcome.MetadataCleared || outcome.FileError != "" {
+		http.Redirect(w, r, adminRedirectErrURL(r, fmt.Sprintf("已撤销公开访问并清理文件（释放 %s），但数据库空间记录更新失败，请稍后执行磁盘 GC 重试", formatBytes(outcome.ReclaimedBytes))), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, adminRedirectURL(r, fmt.Sprintf("已撤销产物并清理文件（释放 %s）", formatBytes(outcome.ReclaimedBytes))), http.StatusSeeOther)
 }
 
 func (s *Server) handleAdminRevokeBatch(w http.ResponseWriter, r *http.Request) {
@@ -261,8 +289,29 @@ func (s *Server) handleAdminRevokeBatch(w http.ResponseWriter, r *http.Request) 
 		http.Redirect(w, r, adminRedirectURL(r, "请先勾选需要清理的产物"), http.StatusSeeOther)
 		return
 	}
-	revoked, reclaimed, _ := s.RevokeBatch(r.Context(), tokens)
-	http.Redirect(w, r, adminRedirectURL(r, fmt.Sprintf("已批量撤销 %d 个产物（释放 %s）", revoked, formatBytes(reclaimed))), http.StatusSeeOther)
+	res := s.RevokeBatchDetailed(r.Context(), tokens)
+	if len(res.FailedTokens) > 0 || len(res.PendingCleanup) > 0 || len(res.PendingMetadataCleanup) > 0 {
+		msg := formatBatchPartialNotice("批量撤销部分完成", res)
+		http.Redirect(w, r, adminRedirectErrURL(r, msg), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, adminRedirectURL(r, fmt.Sprintf("已批量撤销 %d 个产物（释放 %s）", res.Revoked, formatBytes(res.ReclaimedBytes))), http.StatusSeeOther)
+}
+
+func formatBatchPartialNotice(prefix string, res BatchRevokeResult) string {
+	parts := []string{
+		fmt.Sprintf("成功撤销 %d 个（文件已删 %d 个，释放 %s）", res.Revoked, res.FilesDeleted, formatBytes(res.ReclaimedBytes)),
+	}
+	if len(res.FailedTokens) > 0 {
+		parts = append(parts, fmt.Sprintf("撤销失败 %d 个", len(res.FailedTokens)))
+	}
+	if len(res.PendingCleanup) > 0 {
+		parts = append(parts, fmt.Sprintf("待 GC 删盘 %d 个", len(res.PendingCleanup)))
+	}
+	if len(res.PendingMetadataCleanup) > 0 {
+		parts = append(parts, fmt.Sprintf("文件已删但空间记录待 GC 更新 %d 个", len(res.PendingMetadataCleanup)))
+	}
+	return prefix + "：" + strings.Join(parts, "，")
 }
 
 func (s *Server) handleAdminPrune(w http.ResponseWriter, r *http.Request) {
@@ -272,23 +321,28 @@ func (s *Server) handleAdminPrune(w http.ResponseWriter, r *http.Request) {
 	appSlug := strings.TrimSpace(r.FormValue("app"))
 	keep, err := strconv.Atoi(strings.TrimSpace(r.FormValue("keep")))
 	if err != nil || keep < 1 || keep > 100 {
-		http.Redirect(w, r, adminRedirectURL(r, "保留数量必须为 1–100 的整数"), http.StatusSeeOther)
+		http.Redirect(w, r, adminRedirectErrURL(r, "保留数量必须为 1–100 的整数"), http.StatusSeeOther)
 		return
 	}
-	revoked, reclaimed, err := s.PruneOldReleases(r.Context(), appSlug, keep)
+	res, err := s.PruneOldReleases(r.Context(), appSlug, keep)
 	if err != nil {
-		http.Redirect(w, r, adminRedirectURL(r, "按保留策略清理失败"), http.StatusSeeOther)
+		http.Redirect(w, r, adminRedirectErrURL(r, "按保留策略清理失败"), http.StatusSeeOther)
 		return
 	}
 	scope := "全部应用"
 	if appSlug != "" {
 		scope = appSlug
 	}
-	if revoked == 0 {
+	if res.Revoked == 0 && len(res.FailedTokens) == 0 {
 		http.Redirect(w, r, adminRedirectURL(r, fmt.Sprintf("%s 各平台当前均未超过 %d 个版本，无需清理", scope, keep)), http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, adminRedirectURL(r, fmt.Sprintf("已清理 %s 的 %d 个旧产物（每平台保留最新 %d 个，释放 %s）", scope, revoked, keep, formatBytes(reclaimed))), http.StatusSeeOther)
+	if len(res.FailedTokens) > 0 || len(res.PendingCleanup) > 0 || len(res.PendingMetadataCleanup) > 0 {
+		msg := formatBatchPartialNotice(fmt.Sprintf("清理 %s 部分完成", scope), res)
+		http.Redirect(w, r, adminRedirectErrURL(r, msg), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, adminRedirectURL(r, fmt.Sprintf("已清理 %s 的 %d 个旧产物（每平台保留最新 %d 个，释放 %s）", scope, res.Revoked, keep, formatBytes(res.ReclaimedBytes))), http.StatusSeeOther)
 }
 
 func (s *Server) handleAdminRevokeGroup(w http.ResponseWriter, r *http.Request) {
@@ -297,17 +351,22 @@ func (s *Server) handleAdminRevokeGroup(w http.ResponseWriter, r *http.Request) 
 	}
 	token, ok := model.NormalizeToken(r.PathValue("token"))
 	if !ok {
-		http.Redirect(w, r, adminRedirectURL(r, "无效的发布组 Token"), http.StatusSeeOther)
+		http.Redirect(w, r, adminRedirectErrURL(r, "无效的发布组 Token"), http.StatusSeeOther)
 		return
 	}
 	revokeChildren := r.FormValue("revoke_releases") == "1" || r.URL.Query().Get("revoke_releases") == "1"
-	revokedChildren, reclaimed, err := s.RevokeGroupCascade(r.Context(), token, revokeChildren)
+	childRes, err := s.RevokeGroupCascade(r.Context(), token, revokeChildren)
 	if err != nil {
-		http.Redirect(w, r, adminRedirectURL(r, "撤销发布组失败"), http.StatusSeeOther)
+		http.Redirect(w, r, adminRedirectErrURL(r, "撤销发布组失败"), http.StatusSeeOther)
 		return
 	}
 	if revokeChildren {
-		http.Redirect(w, r, adminRedirectURL(r, fmt.Sprintf("已撤销发布组并连带删除 %d 个子产物（释放 %s）", revokedChildren, formatBytes(reclaimed))), http.StatusSeeOther)
+		if len(childRes.FailedTokens) > 0 || len(childRes.PendingCleanup) > 0 || len(childRes.PendingMetadataCleanup) > 0 {
+			msg := formatBatchPartialNotice("已撤销发布组，但子产物级联清理部分失败", childRes)
+			http.Redirect(w, r, adminRedirectErrURL(r, msg), http.StatusSeeOther)
+			return
+		}
+		http.Redirect(w, r, adminRedirectURL(r, fmt.Sprintf("已撤销发布组并连带删除 %d 个子产物（释放 %s）", childRes.Revoked, formatBytes(childRes.ReclaimedBytes))), http.StatusSeeOther)
 		return
 	}
 	http.Redirect(w, r, adminRedirectURL(r, "已撤销发布组链接（保留独立子产物）"), http.StatusSeeOther)
@@ -317,7 +376,11 @@ func (s *Server) handleAdminGC(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdminPost(w, r); !ok {
 		return
 	}
-	purged, reclaimed, _ := s.RunGC(r.Context())
+	purged, reclaimed, err := s.RunGC(r.Context())
+	if err != nil {
+		http.Redirect(w, r, adminRedirectErrURL(r, "磁盘 GC 执行失败"), http.StatusSeeOther)
+		return
+	}
 	http.Redirect(w, r, adminRedirectURL(r, fmt.Sprintf("磁盘 GC 完成：清理 %d 个过期/孤儿目录（释放 %s）", purged, formatBytes(reclaimed))), http.StatusSeeOther)
 }
 
@@ -327,7 +390,7 @@ func (s *Server) handleAdminPurgeClosed(w http.ResponseWriter, r *http.Request) 
 	}
 	filesPurged, reclaimed, delRel, delGrp, err := s.PurgeClosedRecords(r.Context())
 	if err != nil {
-		http.Redirect(w, r, adminRedirectURL(r, "清空失效记录失败"), http.StatusSeeOther)
+		http.Redirect(w, r, adminRedirectErrURL(r, "清空失效记录失败"), http.StatusSeeOther)
 		return
 	}
 	http.Redirect(w, r, adminRedirectURL(r, fmt.Sprintf("已清空失效历史：移除 %d 条发布记录、%d 个发布组、%d 个残留目录（释放 %s）", delRel, delGrp, filesPurged, formatBytes(reclaimed))), http.StatusSeeOther)

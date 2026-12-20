@@ -54,6 +54,8 @@ type ReleaseMeta struct {
 	MinOSVersion              string     `json:"min_os_version,omitempty"`
 	TargetSDK                 string     `json:"target_sdk,omitempty"`
 	SignType                  string     `json:"sign_type,omitempty"`
+	SignVerified              bool       `json:"sign_verified,omitempty"`
+	SignDetail                string     `json:"sign_detail,omitempty"`
 	TeamName                  string     `json:"team_name,omitempty"`
 	ProfileName               string     `json:"profile_name,omitempty"`
 	ProvisionExpiresAt        *time.Time `json:"provision_expires_at,omitempty"`
@@ -68,6 +70,7 @@ type ReleaseMeta struct {
 // Release represents a published artifact acceptance record.
 type Release struct {
 	Token         string      `json:"token"`
+	OwnerID       string      `json:"-"`
 	AppSlug       string      `json:"app_slug"`
 	AppName       string      `json:"app_name"`
 	Kind          Kind        `json:"kind"`
@@ -125,6 +128,7 @@ type ReleaseResponse struct {
 // under one smart-routing landing page (/g/<token>) and universal QR code (/qg/<token>.png).
 type ReleaseGroup struct {
 	Token         string     `json:"token"`
+	OwnerID       string     `json:"-"`
 	AppSlug       string     `json:"app_slug"`
 	AppName       string     `json:"app_name"`
 	Version       string     `json:"version,omitempty"`
@@ -205,7 +209,9 @@ func BuildURLs(r *Release, baseURL, previewDomain string) ReleaseURLs {
 	case KindIOSTrollStore:
 		u.InstallURL = "apple-magnifier://install?url=" + url.QueryEscape(u.DownloadURL)
 	case KindIOSTestFlight:
-		u.InstallURL = r.ExternalURL
+		if ValidateTestFlightURL(r.ExternalURL) == nil {
+			u.InstallURL = strings.TrimSpace(r.ExternalURL)
+		}
 	}
 	if u.InstallURL != "" {
 		u.QRInstallPNGURL = u.QRPNGURL + "?target=install"
@@ -215,12 +221,35 @@ func BuildURLs(r *Release, baseURL, previewDomain string) ReleaseURLs {
 }
 
 var (
-	tokenRe = regexp.MustCompile(`^[a-z0-9]{16,40}$`)
-	slugRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	tokenRe        = regexp.MustCompile(`^[a-z0-9]{16,40}$`)
+	slugRe         = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	tfJoinPathRe   = regexp.MustCompile(`^/join/[A-Za-z0-9_-]{6,64}/?$`)
+	tfInvitePathRe = regexp.MustCompile(`^/v1/invite/[A-Za-z0-9._-]{6,128}/?$`)
 )
 
+// ValidateTestFlightURL ensures TestFlight external URLs strictly point to official Apple TestFlight invite URLs.
+func ValidateTestFlightURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\t ") {
+		return fmt.Errorf("external_url must be a valid Apple TestFlight URL (https://testflight.apple.com/join/...)")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil || u.Host == "" || u.Fragment != "" {
+		return fmt.Errorf("external_url must be a valid Apple TestFlight URL (https://testflight.apple.com/join/...)")
+	}
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if host != "testflight.apple.com" || (port != "" && port != "443") {
+		return fmt.Errorf("external_url host must be testflight.apple.com")
+	}
+	if !tfJoinPathRe.MatchString(u.Path) && !tfInvitePathRe.MatchString(u.Path) {
+		return fmt.Errorf("external_url path must be a valid TestFlight invite path (/join/<code>)")
+	}
+	return nil
+}
+
 // GenerateToken returns a cryptographically random 26-character lowercase base32 token
-// (130 bits of entropy), safe for both URL paths and case-insensitive DNS subdomains.
+// (128 bits of random entropy), safe for both URL paths and case-insensitive DNS subdomains.
 func GenerateToken() (string, error) {
 	var buf [16]byte
 	if _, err := rand.Read(buf[:]); err != nil {

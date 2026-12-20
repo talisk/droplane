@@ -126,6 +126,11 @@
           <span class="panel-sub">{{if .HasLocalAccount}}更新用户名或轮换密码{{else}}创建与 API Token 隔离的独立网页账号{{end}}</span>
         </div>
         <div class="panel-body">
+          {{if .OIDCOnly}}
+            <p class="subtitle" style="margin: 0; color: var(--text-secondary);">
+              当前已通过 <code>DROPLANE_ADMIN_OIDC_ONLY=true</code> 启用<strong>强制 OIDC SSO 模式</strong>：服务端已禁用本地账号密码登录、令牌网页登录及在线创建/修改本地凭据。紧急恢复请使用宿主机离线命令。
+            </p>
+          {{else}}
           <form method="post" action="/admin/security/account">
             <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
             <div class="field">
@@ -150,6 +155,7 @@
               {{if .HasLocalAccount}}保存并下线其他设备{{else}}创建独立管理员账号{{end}}
             </button>
           </form>
+          {{end}}
         </div>
       </section>
 
@@ -159,7 +165,9 @@
           <span class="panel-sub">RFC 6238 · 30s 动态码 + 8 个一次性恢复码</span>
         </div>
         <div class="panel-body">
-          {{if not .HasLocalAccount}}
+          {{if .OIDCOnly}}
+            <p class="subtitle" style="margin: 0;">强制 OIDC SSO 模式下不使用本地 2FA，请在您的身份提供方（IdP）中强制配置 MFA。</p>
+          {{else if not .HasLocalAccount}}
             <p class="subtitle" style="margin: 0;">请先在左侧创建独立管理员账号与密码，之后即可扫码绑定 TOTP 两步验证。</p>
           {{else if .Account.TOTPEnabled}}
             <p class="subtitle" style="margin: 0 0 14px; color: var(--text-secondary);">
@@ -261,7 +269,7 @@
           </div>
           <div class="meta-item">
             <div class="meta-label">OIDC 状态 / 提供方</div>
-            <div class="meta-val">{{if .OIDCEnabled}}已启用 · {{.OIDC.Label}}{{if .OIDC.AutoRedirect}}（自动跳转 SSO）{{end}}{{else}}未配置（通过环境变量接入）{{end}}</div>
+            <div class="meta-val">{{if .OIDCEnabled}}已启用 · {{.OIDC.Label}}{{if .OIDCOnly}}（强制仅 OIDC SSO）{{else if .OIDC.AutoRedirect}}（混合模式 · 自动跳转 SSO）{{else}}（混合模式）{{end}}{{else}}未配置（通过环境变量接入）{{end}}</div>
           </div>
           {{if .OIDCEnabled}}
           <div class="meta-item">
@@ -277,8 +285,8 @@
             <div class="meta-val">
               {{if .OIDC.HasAllowlist}}
                 {{if .OIDC.AllowedGroups}}允许分组：<span class="mono">{{join .OIDC.AllowedGroups ", "}}</span>{{end}}
-                {{if .OIDC.AllowedEmails}} · 允许邮箱：<span class="mono">{{join .OIDC.AllowedEmails ", "}}</span>{{end}}
-                {{if .OIDC.AllowedSubjects}} · 允许账号：<span class="mono">{{join .OIDC.AllowedSubjects ", "}}</span>{{end}}
+                {{if .OIDC.AllowedEmails}} · 允许已验证邮箱：<span class="mono">{{join .OIDC.AllowedEmails ", "}}</span>{{end}}
+                {{if .OIDC.AllowedSubjects}} · 允许精确 OIDC sub：<span class="mono">{{join .OIDC.AllowedSubjects ", "}}</span>{{end}}
               {{else}}
                 未设置服务端白名单 — 信任 IdP（如 authentik Application Policy Bindings）的访问授权策略。
               {{end}}

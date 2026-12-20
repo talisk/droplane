@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/talisk/droplane/internal/model"
 	"github.com/talisk/droplane/internal/server"
+	"github.com/talisk/droplane/internal/store"
 )
 
 func TestCLIEndToEnd_AllModes(t *testing.T) {
@@ -73,6 +75,8 @@ func TestCLIEndToEnd_AllModes(t *testing.T) {
 	}
 	if fi, err := os.Stat(qrOut); err != nil || fi.Size() == 0 {
 		t.Fatalf("expected QR PNG at %s", qrOut)
+	} else if fi.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("expected QR PNG mode 0600, got %04o", fi.Mode().Perm())
 	}
 
 	// 2. Publish iOS Ad-Hoc IPA (already signed fast-path) + landing & direct-install QR PNGs
@@ -264,7 +268,274 @@ func writeSyntheticIPAToFile(t *testing.T, outPath string, withAdHoc bool) {
 		}, plist.XMLFormat, "  ")
 		pw, _ := zw.Create("Payload/CLIIOS.app/embedded.mobileprovision")
 		_, _ = pw.Write(append([]byte("CMS"), provXML...))
+		cs, _ := zw.Create("Payload/CLIIOS.app/_CodeSignature/CodeResources")
+		_, _ = cs.Write([]byte("<plist/>"))
 	}
 	_ = zw.Close()
 	_ = f.Close()
+}
+
+func TestCLI_OriginBoundTokenAndHTTPSValidation(t *testing.T) {
+	// M-06: Reject non-loopback HTTP, refuse sending config token to a different origin,
+	// and refuse cross-origin/downgrade redirects carrying Authorization.
+	if err := ValidateClientServerURL("http://drop.example.com"); err == nil {
+		t.Fatal("expected remote http:// server URL to be rejected")
+	}
+	if err := ValidateClientServerURL("https://drop.example.com"); err != nil {
+		t.Fatalf("expected https:// server URL to be accepted: %v", err)
+	}
+	if err := ValidateClientServerURL("http://127.0.0.1:8090"); err != nil {
+		t.Fatalf("expected loopback http:// to be accepted: %v", err)
+	}
+
+	gcfg := GlobalConfig{
+		Server:      "https://prod.example.com",
+		Token:       "prod-secret-token-0123456789",
+		TokenOrigin: "https://prod.example.com:443",
+	}
+	// Same origin inherits config token.
+	if _, tok, err := ResolveServerAndToken(gcfg, "https://prod.example.com:443", ""); err != nil || tok != gcfg.Token {
+		t.Fatalf("expected same-origin token inheritance, got tok=%q err=%v", tok, err)
+	}
+	// Different --server MUST NOT inherit config token.
+	if _, _, err := ResolveServerAndToken(gcfg, "https://evil.example.com", ""); err == nil {
+		t.Fatal("expected cross-origin server override without explicit --token to fail")
+	}
+	// Explicit --token for new server succeeds.
+	if _, tok, err := ResolveServerAndToken(gcfg, "https://staging.example.com", "staging-token-0123456789"); err != nil || tok != "staging-token-0123456789" {
+		t.Fatalf("expected explicit token for new server to succeed, got tok=%q err=%v", tok, err)
+	}
+	// Placeholder token is rejected.
+	if _, _, err := ResolveServerAndToken(GlobalConfig{Server: "https://drop.example.com", Token: "REPLACE_WITH_TOKEN"}, "", ""); err == nil {
+		t.Fatal("expected placeholder token to be rejected")
+	}
+
+	// Client must refuse cross-origin redirect without leaking Authorization header.
+	var leakedAuth string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		leakedAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer redir.Close()
+
+	client := NewClient(redir.URL, "secret-token-0123456789")
+	if _, err := client.Stats(t.Context()); err == nil {
+		t.Fatal("expected cross-origin redirect to be rejected")
+	}
+	if leakedAuth != "" {
+		t.Fatalf("Authorization header leaked across redirect: %q", leakedAuth)
+	}
+}
+
+func TestCLI_WebAutoDetectAndProjectRootSafety(t *testing.T) {
+	// M-13: An isolated directory with index.html + NOTES.md (no dist/build/out) must NOT be auto-selected,
+	// explicit project root must require --allow-project-root, and pre-built ZIPs with sensitive files must be rejected.
+	tmp := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmp, "index.html"), []byte("<h1>hi</h1>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "NOTES.md"), []byte("internal notes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(tmp); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"publish", "web", "--dry-run"}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("expected publish web --dry-run without explicit build dir to fail, got stdout=%s", stdout.String())
+	}
+
+	// Project root with go.mod + index.html must be refused without --allow-project-root.
+	_ = os.WriteFile(filepath.Join(tmp, "go.mod"), []byte("module example.com/test\n"), 0o644)
+	stdout.Reset()
+	stderr.Reset()
+	code = Run([]string{"publish", "web", tmp, "--dry-run"}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("expected explicit project root publish without --allow-project-root to fail, stdout=%s", stdout.String())
+	}
+
+	// With --allow-project-root, dry-run prints manifest and succeeds.
+	stdout.Reset()
+	stderr.Reset()
+	code = Run([]string{"publish", "web", tmp, "--allow-project-root", "--dry-run", "--json"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected --allow-project-root --dry-run to succeed, stderr=%s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `"files"`) {
+		t.Fatalf("expected dry-run JSON to include files manifest: %s", stdout.String())
+	}
+
+	// Pre-built ZIP containing .env must be rejected locally.
+	badZip := filepath.Join(tmp, "bad.zip")
+	f, err := os.Create(badZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	w1, _ := zw.Create("index.html")
+	_, _ = w1.Write([]byte("<h1>hi</h1>"))
+	w2, _ := zw.Create(".env")
+	_, _ = w2.Write([]byte("SECRET=1"))
+	_ = zw.Close()
+	_ = f.Close()
+
+	stdout.Reset()
+	stderr.Reset()
+	code = Run([]string{"publish", "web", badZip, "--dry-run"}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("expected pre-built zip containing .env to be rejected, stdout=%s", stdout.String())
+	}
+}
+
+func TestCLI_TestFlightValidation_QRPermissions_AndOfflineAdminReset(t *testing.T) {
+	// M-12: Arbitrary HTTPS URL must be rejected locally by CLI for TestFlight.
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{
+		"publish", "ios",
+		"--mode", "testflight",
+		"--skip-asc-upload",
+		"--tf-url", "https://phishing.example.com/install",
+		"--server", "http://127.0.0.1:8090",
+		"--token", "cli-test-token-0123456789",
+	}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatal("expected arbitrary non-Apple TestFlight URL to be rejected by CLI")
+	}
+
+	// M-04: Offline `admin reset-2fa` atomically disables TOTP and revokes existing sessions.
+	dataDir := t.TempDir()
+	st, err := store.Open(filepath.Join(dataDir, "droplane.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err := st.UpsertAdminAccount(t.Context(), "admin", "$pbkdf2-sha256$i=10000$aa$bb", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.EnableAdminTOTP(t.Context(), "SECRETSEED", 0, []string{"h1"}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateAdminSession(t.Context(), &store.AdminSession{
+		TokenHash:         "sess-hash-1",
+		CSRFToken:         "csrf-1",
+		Subject:           "admin",
+		DisplayName:       "admin",
+		AuthMethod:        "password+2fa",
+		CredentialVersion: 1,
+		CreatedAt:         now,
+		LastSeenAt:        now,
+		ExpiresAt:         now.Add(24 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	stdout.Reset()
+	stderr.Reset()
+	code = Run([]string{"admin", "reset-2fa", "--data-dir", dataDir}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("admin reset-2fa failed: %s", stderr.String())
+	}
+	st2, err := store.Open(filepath.Join(dataDir, "droplane.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	acc, err := st2.GetAdminAccount(t.Context())
+	if err != nil || acc.TOTPEnabled {
+		t.Fatalf("expected TOTP disabled after reset-2fa, acc=%+v err=%v", acc, err)
+	}
+	if _, err := st2.GetAdminSession(t.Context(), "sess-hash-1", now); err == nil {
+		t.Fatal("expected existing session to be revoked after admin reset-2fa")
+	}
+}
+
+func TestCLI_UnboundImplicitToken_AtomicQRPermissions_AndPartialRevokeExitCode(t *testing.T) {
+	// 1. M-06: Implicit token with empty TokenOrigin MUST be refused unless --token is passed explicitly.
+	if _, _, err := ResolveServerAndToken(GlobalConfig{
+		Server: "https://drop.example.com",
+		Token:  "unbound-implicit-token-0123456789",
+	}, "", ""); err == nil {
+		t.Fatal("expected implicit token with empty TokenOrigin to be refused")
+	}
+
+	// 2. L-03: writePrivateFileAtomic tightens existing 0644 file to 0600 and refuses symlink target.
+	tmp := t.TempDir()
+	existing := filepath.Join(tmp, "qr.png")
+	if err := os.WriteFile(existing, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFileAtomic(existing, []byte("new-qr")); err != nil {
+		t.Fatalf("writePrivateFileAtomic overwrite failed: %v", err)
+	}
+	fi, err := os.Stat(existing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("expected atomic overwrite to tighten permissions to 0600, got %04o", fi.Mode().Perm())
+	}
+	symTarget := filepath.Join(tmp, "qr-link.png")
+	if err := os.Symlink(existing, symTarget); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFileAtomic(symTarget, []byte("evil")); err == nil {
+		t.Fatal("expected writePrivateFileAtomic to refuse overwriting a symlink")
+	}
+
+	// 3. M-10: CLI `droplane revoke` & `group revoke` MUST exit non-zero (3) on partial cleanup failure
+	// and accurately distinguish file deletion failure vs metadata-only DB cleanup failure.
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "/groups/grpmeta") {
+			_, _ = w.Write([]byte(`{"token":"grpmeta","status":"revoked","revoked_releases":true,"revoked_count":1,"files_deleted":1,"reclaimed_bytes":1024,"pending_metadata_cleanup":["tok1"]}`))
+			return
+		}
+		if strings.Contains(r.URL.Path, "/groups/") {
+			_, _ = w.Write([]byte(`{"token":"grp","status":"revoked","revoked_releases":true,"revoked_count":1,"files_deleted":0,"reclaimed_bytes":0,"pending_cleanup":["tok1"]}`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/metaonly") {
+			_, _ = w.Write([]byte(`{"token":"metaonly","status":"revoked_pending_cleanup","access_revoked":true,"files_deleted":true,"metadata_cleared":false,"reclaimed_bytes":2048,"cleanup_error":"artifact files deleted but db size cleanup failed; retry via gc"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"token":"abc","status":"revoked_pending_cleanup","access_revoked":true,"files_deleted":false,"metadata_cleared":false,"reclaimed_bytes":0,"cleanup_error":"artifact file removal failed; retry via gc"}`))
+	}))
+	defer mockSrv.Close()
+
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"revoke", "--server", mockSrv.URL, "--token", "admin-token-0123456789", "abc"}, &stdout, &stderr)
+	if code != 3 || !strings.Contains(stdout.String(), "files pending cleanup") {
+		t.Fatalf("expected exit 3 + files pending cleanup, got %d (stdout=%s stderr=%s)", code, stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = Run([]string{"revoke", "--server", mockSrv.URL, "--token", "admin-token-0123456789", "metaonly"}, &stdout, &stderr)
+	if code != 3 || !strings.Contains(stdout.String(), "database space metadata pending gc cleanup") || strings.Contains(stdout.String(), "files pending cleanup") {
+		t.Fatalf("expected exit 3 + metadata cleanup notice (not files pending), got %d (stdout=%s stderr=%s)", code, stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = Run([]string{"group", "revoke", "--revoke-releases", "--server", mockSrv.URL, "--token", "admin-token-0123456789", "grp"}, &stdout, &stderr)
+	if code != 3 || !strings.Contains(stderr.String(), "pending disk cleanup") {
+		t.Fatalf("expected exit 3 + pending disk cleanup warning, got %d (stdout=%s stderr=%s)", code, stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = Run([]string{"group", "revoke", "--revoke-releases", "--server", mockSrv.URL, "--token", "admin-token-0123456789", "grpmeta"}, &stdout, &stderr)
+	if code != 3 || !strings.Contains(stderr.String(), "db space metadata pending gc cleanup") || strings.Contains(stderr.String(), "pending disk cleanup") {
+		t.Fatalf("expected exit 3 + db metadata warning (not disk cleanup), got %d (stdout=%s stderr=%s)", code, stdout.String(), stderr.String())
+	}
 }

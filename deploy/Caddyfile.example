@@ -9,6 +9,12 @@
 drop.example.com {
     encode zstd gzip
 
+    # Defense-in-depth when wildcard preview domain (*.p.example.com) is enabled:
+    # block /w/* on the primary origin (Droplane also returns 404 on /w/* when DROPLANE_PREVIEW_DOMAIN is set).
+    # Comment out these two lines ONLY if deploying in single-domain mode (DROPLANE_PREVIEW_DOMAIN="").
+    @main_web_preview path /w /w/*
+    respond @main_web_preview 404
+
     # Optional Mode A (Private /admin): restrict /admin to your VPN/Tailnet/LAN CIDR.
     # Leave commented for Mode B/C/D (Public /admin protected by Standalone 2FA and/or OIDC SSO).
     # @admin_denied {

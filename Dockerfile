@@ -1,17 +1,19 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:alpine AS builder
+# Pinned multi-arch digests (refresh digests deliberately when updating base images).
+FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS builder
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
-COPY . .
+RUN go mod download && go mod verify
+COPY cmd ./cmd
+COPY internal ./internal
 ARG VERSION=0.1.0
 ARG COMMIT=docker
 RUN CGO_ENABLED=0 go build \
     -ldflags="-s -w -X github.com/talisk/droplane/internal/cli.Version=${VERSION} -X github.com/talisk/droplane/internal/cli.Commit=${COMMIT}" \
     -o /out/droplane ./cmd/droplane
 
-FROM alpine:3.21
+FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
 RUN apk add --no-cache ca-certificates tzdata \
     && addgroup -S droplane \
     && adduser -S -G droplane -h /data droplane \

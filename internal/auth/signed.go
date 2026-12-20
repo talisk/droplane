@@ -8,8 +8,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
+
+const sealedSecretPrefix = "enc:v1:"
 
 type sealedEnvelope struct {
 	Exp     int64           `json:"exp"`
@@ -90,4 +93,62 @@ func OpenJSON(secret, purpose, raw string, now time.Time, dst any) error {
 		return fmt.Errorf("decode payload: %w", err)
 	}
 	return nil
+}
+
+// IsSealedSecret reports whether stored holds an encrypted secret produced by SealSecret.
+func IsSealedSecret(stored string) bool {
+	return strings.HasPrefix(stored, sealedSecretPrefix)
+}
+
+// SealSecret encrypts a plaintext secret string at rest using AES-256-GCM bound to purpose.
+func SealSecret(key, purpose, plaintext string) (string, error) {
+	if plaintext == "" {
+		return "", nil
+	}
+	block, err := aes.NewCipher(deriveAEADKey(key, purpose))
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	sealed := gcm.Seal(nonce, nonce, []byte(plaintext), []byte(purpose))
+	return sealedSecretPrefix + base64.RawURLEncoding.EncodeToString(sealed), nil
+}
+
+// OpenSecret decrypts a secret stored by SealSecret.
+// Legacy plaintext values without the enc:v1: prefix are returned as-is for transparent migration.
+func OpenSecret(key, purpose, stored string) (string, error) {
+	if stored == "" {
+		return "", nil
+	}
+	if !strings.HasPrefix(stored, sealedSecretPrefix) {
+		return stored, nil
+	}
+	data, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(stored, sealedSecretPrefix))
+	if err != nil {
+		return "", fmt.Errorf("decode sealed secret: %w", err)
+	}
+	block, err := aes.NewCipher(deriveAEADKey(key, purpose))
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	if len(data) <= gcm.NonceSize() {
+		return "", fmt.Errorf("truncated sealed secret")
+	}
+	nonce, ciphertext := data[:gcm.NonceSize()], data[gcm.NonceSize():]
+	plain, err := gcm.Open(nil, nonce, ciphertext, []byte(purpose))
+	if err != nil {
+		return "", fmt.Errorf("decrypt sealed secret: %w", err)
+	}
+	return string(plain), nil
 }

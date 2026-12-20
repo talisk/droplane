@@ -14,8 +14,8 @@
 
 | 模式 | 本地输入 | 自动处理 / 签名 | 公网验收体验 |
 | --- | --- | --- | --- |
-| **Web 预览** (`web`) | `dist/` 等构建目录或 `.zip` | CLI 自动打包（过滤 `.env*`、`.git`、`node_modules`），服务端防 Zip Slip / 软链 / 压缩炸弹安全解压，支持 SPA 回退 | 独立通配符子域名 `https://<token>.p.example.com/`（原生兼容 Vite/Next/Vue/React 绝对路径且与主域同源隔离），另支持 `/w/<token>/` 路径兜底 |
-| **Android APK** (`android`) | `.apk` | 解析 `AndroidManifest.xml`（包名、版本号、SDK 要求、图标）并校验 v1/v2/v3 签名 | 验收页 + 二维码 + APK 直链下载 + 微信/企微/钉钉/飞书内置浏览器跳转提示 |
+| **Web 预览** (`web`) | `dist/` 等显式构建目录或 `.zip` | CLI 自动打包显式构建目录（过滤隐藏目录、密钥、证书、数据库，上传前检查已有 `.zip`），服务端基于 `os.Root` 防 Zip Slip / 软链 / 压缩炸弹安全解压，支持 SPA 回退 | 独立通配符子域名 `https://<token>.p.example.com/`（启用后主域 `/w/` 拒绝服务，彻底同源隔离）；单域名模式在 `/w/<token>/` 启用不透明源 CSP 沙箱 |
+| **Android APK** (`android`) | `.apk` | 有界解析二进制 `AndroidManifest.xml`（包名、版本号、SDK 要求、像素受限图标），检测 v1/v2/v3 签名标记（可选 `apksigner` 密码学验签与发布者证书校验） | 验收页（明确区分未验签标记与已验签状态）+ 二维码 + APK 直链下载 + 微信/企微/钉钉/飞书内置浏览器跳转提示 |
 | **iOS Ad-Hoc** (`ios-adhoc`) | `.xcarchive` / `.ipa` / `.app` | macOS 原生自动签名（`xcodebuild`/`codesign`），也支持服务端按需 `zsign`（MIT）重签；自动解析 `Info.plist` 与 `embedded.mobileprovision` | 一键 `itms-services://` OTA 安装、动态 `manifest.plist`、已授权测试机数量与脱敏 UDID 末四位、iOS 16+ 开发者模式引导 |
 | **iOS TrollStore** (`ios-trollstore`) | `.xcarchive` / `.ipa` / `.tipa` / `.app` | 自动剥离会过期的 `embedded.mobileprovision`，保留 Entitlements 并执行 Ad-Hoc 伪签（`codesign -s -` / `ldid`），打包 `.tipa` | 主按钮 `apple-magnifier://install?url=...` 一键唤起 TrollStore 安装 + 备用直接下载 `.tipa` 手动导入 |
 | **iOS TestFlight** (`ios-testflight`) | `.xcarchive` / `.ipa` / 仅元数据 | 通过 App Store Connect API（`.p8` 密钥，免密码与 2FA）调 `xcrun altool` 自动上传，并在平台登记统一验收卡 | 统一验收页与二维码，一键跳转 TestFlight 安装，与 Web/Android/Ad-Hoc/TrollStore 共用发布记录与通知 |
@@ -24,10 +24,10 @@
 
 ## 安全边界与生命周期治理
 
-- **高熵不可猜测短链**：每个发布生成 130-bit 加密随机小写 base32 token（天然兼容 URL 与大小写不敏感的 DNS 子域名）。
-- **零公网枚举面**：根路径 `/` 与未知路径直接 `404`；全部公网页面注入 `X-Robots-Tag: noindex, nofollow, noarchive` 与 `Referrer-Policy: no-referrer`。
-- **同源隔离**：Web 静态预览运行在独立通配符子域 `*.<preview-domain>`，与平台主域 `/admin` 会话和 API 完全隔离。
-- **权限分离**：`DROPLANE_ADMIN_TOKEN` 用于管理台、列表与撤销；可另配只写 `DROPLANE_UPLOAD_TOKENS` 供 CI 或项目上传。
+- **高熵不可猜测短链**：每个发布生成 128 位随机输入、26 字符小写 Base32 编码的加密随机 token（天然兼容 URL 与大小写不敏感的 DNS 子域名）。
+- **零公网枚举面**：根路径 `/` 与未知路径直接 `404`；全部公网受令牌保护响应注入 `X-Robots-Tag: noindex, nofollow, noarchive`、`Referrer-Policy: no-referrer` 与 `Cache-Control: no-store`。
+- **同源隔离**：配置 `DROPLANE_PREVIEW_DOMAIN` 后，Web 静态预览仅运行在独立通配符子域 `*.<preview-domain>`，主域 `/w/*` 直接返回 `404`；单域名模式下 `/w/<token>/` 注入不透明源 CSP 沙箱以隔离 `/admin`。
+- **权限与项目分离**：`DROPLANE_ADMIN_TOKEN` 用于管理台、读取列表与撤销；只写 `DROPLANE_UPLOAD_TOKENS` 支持按项目限定范围（`app1+app2:secret`），不可读取详情或触发服务端重签；服务端重签需独立配置 `DROPLANE_SIGN_TOKENS`。
 - **自动过期与磁盘配额**：支持 `--ttl 24h/7d/30d/never`、单项目保留上限、全局磁盘配额与定时 GC；`droplane revoke <token>` 秒级下线返回 `410 Gone` 并删除底层文件。
 - **推送通知**：支持通用 JSON Webhook 与 **Bark** 推送。
 

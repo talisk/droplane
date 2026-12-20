@@ -82,11 +82,14 @@ DROPLANE_OIDC_SCOPES=openid profile email groups
 # Strongly recommended: defense-in-depth group allowlist (in addition to authentik policy bindings)
 DROPLANE_OIDC_ALLOWED_GROUPS=droplane-admins
 
-# Optional: also allow specific emails or usernames/subjects
+# Optional: also allow specific verified emails (requires email_verified=true) or exact case-sensitive OIDC sub values
 # DROPLANE_OIDC_ALLOWED_EMAILS=admin@example.com
-# DROPLANE_OIDC_ALLOWED_SUBJECTS=akadmin
+# DROPLANE_OIDC_ALLOWED_SUBJECTS=<exact-oidc-sub-claim>
 
-# Optional: auto-redirect /admin straight to authentik (append /admin?local=1 to bypass)
+# Optional: enforce true SSO-only mode (disables local password/token web login and online local account edits)
+# DROPLANE_ADMIN_OIDC_ONLY=true
+
+# Optional (hybrid mode only): auto-redirect /admin straight to authentik (append /admin?local=1 to bypass)
 DROPLANE_OIDC_AUTO_REDIRECT=false
 
 # Optional: disable raw admin token web login (CLI/API unaffected)

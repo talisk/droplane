@@ -40,7 +40,9 @@ func DetectAppSlug(dir string) string {
 	return slug
 }
 
-// DetectWebDir locates common frontend static build output directories.
+// DetectWebDir locates explicit frontend static build output directories.
+// It intentionally does NOT fall back to the working directory itself so source roots
+// containing index.html (e.g. Vite projects) are never packaged accidentally.
 func DetectWebDir(dir string) string {
 	candidates := []string{
 		"dist",
@@ -56,10 +58,37 @@ func DetectWebDir(dir string) string {
 			return full
 		}
 	}
-	if fi, err := os.Stat(filepath.Join(dir, "index.html")); err == nil && !fi.IsDir() {
-		return dir
-	}
 	return ""
+}
+
+// IsLikelyProjectRoot reports whether dir appears to be a source repository or project root
+// rather than an isolated build output directory.
+func IsLikelyProjectRoot(dir string) bool {
+	markers := []string{
+		".git",
+		"package.json",
+		"go.mod",
+		"Cargo.toml",
+		"pyproject.toml",
+		"pom.xml",
+		"Gemfile",
+		"composer.json",
+		"pubspec.yaml",
+		"droplane.yaml",
+		".droplane.yaml",
+		"droplane.yml",
+		".droplane.yml",
+		"Dockerfile",
+		"docker-compose.yml",
+		"docker-compose.yaml",
+		"Makefile",
+	}
+	for _, m := range markers {
+		if _, err := os.Stat(filepath.Join(dir, m)); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // DetectAndroidAPK locates the newest APK in common Gradle / Flutter output paths.

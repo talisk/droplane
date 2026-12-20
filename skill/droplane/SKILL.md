@@ -59,18 +59,16 @@ Do **NOT** fail abruptly or invent URLs/tokens. Actively guide the user using **
    ```
 3. To collect and write the actual Server URL + Token cleanly:
    - **If the harness provides a private secret-input tool** (e.g. `request_secret` with `delivery: "file"`), open it for `server` and `token`, then write `~/.config/droplane/config.toml` (`chmod 600`) directly from those files without echoing the token.
-   - **Otherwise** (if only `ask_question` / chat is available), offer a safe choice via `ask_question`:
-     - `(Recommended) Run a local silent terminal one-liner (keeps token out of chat logs)`:
-       ```bash
-       mkdir -p ~/.config/droplane && chmod 700 ~/.config/droplane
-       read -r "S?Droplane Server URL (e.g. https://drop.example.com): "
-       read -rs "T?Droplane Token: " && echo
-       umask 077 && printf 'server = "%s"\ntoken = "%s"\ndefault_ttl = "7d"\n' "${S%/}" "$T" > ~/.config/droplane/config.toml
-       chmod 600 ~/.config/droplane/config.toml && unset S T && echo "Saved ~/.config/droplane/config.toml (0600)"
-       ```
-       *(In bash, replace `read -r "S?..."` with `read -rp "..." S` and `read -rs "T?..."` with `read -rsp "..." T`.)*
-     - Or let the user reply with the values so you write `~/.config/droplane/config.toml` (`chmod 600`) without ever echoing the token back.
-4. Once configured, verify connectivity (`droplane doctor` if installed, otherwise `curl -fsS "${DROPLANE_SERVER}/healthz"`).
+   - **Otherwise** (never ask the user to paste raw tokens into plain chat logs), instruct the user to run a local silent terminal command:
+     ```bash
+     mkdir -p ~/.config/droplane && chmod 700 ~/.config/droplane
+     read -r "S?Droplane Server URL (must be https:// for remote servers): "
+     read -rs "T?Droplane Token: " && echo
+     umask 077 && printf 'server = "%s"\ntoken = "%s"\ndefault_ttl = "7d"\n' "${S%/}" "$T" > ~/.config/droplane/config.toml
+     chmod 600 ~/.config/droplane/config.toml && unset S T && echo "Saved ~/.config/droplane/config.toml (0600)"
+     ```
+     *(In bash, replace `read -r "S?..."` with `read -rp "..." S` and `read -rs "T?..."` with `read -rsp "..." T`.)*
+4. Once configured, verify connectivity (`droplane doctor` if installed, otherwise `curl -fsS "${DROPLANE_SERVER}/healthz"`). Remote servers MUST use `https://`.
 
 ### 2. Detect Transport Mode (CLI vs Zero-Install `curl` Fallback)
 
@@ -101,6 +99,9 @@ Check `.droplane.yaml` if present, then locate or build the artifact:
 Always pass `--json` (for clean parsing):
 
 ```bash
+# Always allocate a private 0700 per-task temp directory for local QR files
+QR_DIR="$(mktemp -d -t droplane-qr.XXXXXX)" && chmod 700 "$QR_DIR"
+
 # Multi-OS / Multi-Variant Bundle (Recommended when publishing >=2 targets — one OS-routing hub + all QR codes!)
 droplane publish bundle --app <slug> --version 1.0.0 --ttl 7d --notes "<summary>" \
   --web ./dist \
@@ -108,23 +109,23 @@ droplane publish bundle --app <slug> --version 1.0.0 --ttl 7d --notes "<summary>
   --ios-adhoc ./build/App.xcarchive \
   --ios-trollstore ./build/App.xcarchive \
   --ios-testflight-url https://testflight.apple.com/join/<code> --skip-asc-upload \
-  --qr-out /tmp/droplane-qr-hub.png \
-  --qr-ios-out /tmp/droplane-qr-ios-install.png \
+  --qr-out "${QR_DIR}/qr-hub.png" \
+  --qr-ios-out "${QR_DIR}/qr-ios-install.png" \
   --json
 
 # Or combine already-uploaded release tokens into a unified OS-routing hub:
 droplane group create --app <slug> --version 1.0.0 --tokens "<tok1>,<tok2>,<tok3>" \
-  --qr-out /tmp/droplane-qr-hub.png --json
+  --qr-out "${QR_DIR}/qr-hub.png" --json
 
 # Single-target publishes (also pass --qr-install-out for iOS so iPhone Camera scans iTunes OTA directly!)
-droplane publish web ./dist --app <slug> --ttl 7d --notes "<summary>" --qr-out /tmp/droplane-qr.png --json
-droplane publish android ./path/to/app-release.apk --app <slug> --ttl 7d --notes "<summary>" --qr-out /tmp/droplane-qr.png --json
+droplane publish web ./dist --app <slug> --ttl 7d --notes "<summary>" --qr-out "${QR_DIR}/qr.png" --json
+droplane publish android ./path/to/app-release.apk --app <slug> --ttl 7d --notes "<summary>" --qr-out "${QR_DIR}/qr.png" --json
 droplane publish ios ./build/App.xcarchive --mode adhoc --app <slug> --ttl 7d --notes "<summary>" \
-  --qr-install-out /tmp/droplane-qr-ios-install.png --qr-out /tmp/droplane-qr-landing.png --json
+  --qr-install-out "${QR_DIR}/qr-ios-install.png" --qr-out "${QR_DIR}/qr-landing.png" --json
 droplane publish ios ./build/App.xcarchive --mode testflight --tf-url https://testflight.apple.com/join/<code> --app <slug> --ttl 14d --notes "<summary>" \
-  --qr-install-out /tmp/droplane-qr-ios-install.png --qr-out /tmp/droplane-qr-landing.png --json
+  --qr-install-out "${QR_DIR}/qr-ios-install.png" --qr-out "${QR_DIR}/qr-landing.png" --json
 droplane publish ios ./build/App.xcarchive --mode trollstore --app <slug> --ttl 7d --notes "<summary>" \
-  --qr-install-out /tmp/droplane-qr-ios-install.png --qr-out /tmp/droplane-qr-landing.png --json
+  --qr-install-out "${QR_DIR}/qr-ios-install.png" --qr-out "${QR_DIR}/qr-landing.png" --json
 ```
 
 ### 4B. Zero-Install `curl` Fallback (Any Public Linux/macOS/Cloud Device)
@@ -132,6 +133,7 @@ droplane publish ios ./build/App.xcarchive --mode trollstore --app <slug> --ttl 
 Load `DROPLANE_SERVER` and `DROPLANE_TOKEN` from environment or `~/.config/droplane/config.toml` (never echo the token):
 
 ```bash
+set -euo pipefail
 if [ -z "${DROPLANE_SERVER:-}" ] || [ -z "${DROPLANE_TOKEN:-}" ]; then
   eval "$(python3 - <<'PY'
 import os, shlex, tomllib
@@ -142,49 +144,64 @@ print("DROPLANE_TOKEN=" + shlex.quote(cfg.get("token", "")))
 PY
 )"
 fi
+# Strictly validate HTTPS (or exact loopback host for local dev) via URL parser (no loose prefix checks)
+DROPLANE_SERVER="${DROPLANE_SERVER}" python3 - <<'PY'
+import os, sys, urllib.parse
+u = urllib.parse.urlparse(os.environ.get("DROPLANE_SERVER", "").strip())
+host = (u.hostname or "").lower()
+if u.scheme == "https" and host and not u.username and not u.password:
+    sys.exit(0)
+if u.scheme == "http" and host in ("127.0.0.1", "localhost", "::1") and not u.username and not u.password:
+    sys.exit(0)
+sys.exit("Refusing insecure or invalid DROPLANE_SERVER (require https:// or loopback http://)")
+PY
+
 BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
 SHA="$(git rev-parse HEAD 2>/dev/null || true)"
 
-# 1) Web directory -> safe zip (skips .env*, .git, node_modules) -> upload
-(cd ./dist && zip -qr /tmp/droplane-web.zip . -x "*.git*" "*node_modules/*" ".env" ".env.*" "*/.env" "*/.env.*" "*.DS_Store" "__MACOSX/*")
-curl -fsS -X POST "${DROPLANE_SERVER}/api/v1/releases" \
-  -H "Authorization: Bearer ${DROPLANE_TOKEN}" \
+umask 077
+TMP_DIR="$(mktemp -d -t droplane-upload.XXXXXX)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+chmod 700 "$TMP_DIR"
+printf 'header = "Authorization: Bearer %s"\n' "${DROPLANE_TOKEN}" > "${TMP_DIR}/curl-auth.cfg"
+chmod 600 "${TMP_DIR}/curl-auth.cfg"
+
+# 1) Web directory -> verify no symlinks in build output -> private safe zip -> upload (no redirects)
+if find ./dist -type l | grep -q .; then
+  echo "Refusing web directory containing symlinks" >&2; exit 1
+fi
+(cd ./dist && zip -qr "${TMP_DIR}/web.zip" . -x "*.git*" "*node_modules/*" ".env" ".env.*" "*/.env" "*/.env.*" "droplane.yaml" "droplane.yml" ".droplane.*" "*.DS_Store" "__MACOSX/*" "*.pem" "*.key" "*.p12" "*.p8" "*.mobileprovision" "*.db" "*.sqlite*")
+curl -fsS --proto '=https,http' -K "${TMP_DIR}/curl-auth.cfg" -X POST "${DROPLANE_SERVER}/api/v1/releases" \
   -F "kind=web" -F "app=<slug>" -F "ttl=7d" -F "spa_fallback=true" \
   -F "branch=${BRANCH}" -F "commit_sha=${SHA}" -F "notes=<summary>" \
-  -F "file=@/tmp/droplane-web.zip"
-rm -f /tmp/droplane-web.zip
+  -F "file=@${TMP_DIR}/web.zip"
 
 # 2) Android APK
-curl -fsS -X POST "${DROPLANE_SERVER}/api/v1/releases" \
-  -H "Authorization: Bearer ${DROPLANE_TOKEN}" \
+curl -fsS --proto '=https,http' -K "${TMP_DIR}/curl-auth.cfg" -X POST "${DROPLANE_SERVER}/api/v1/releases" \
   -F "kind=android" -F "app=<slug>" -F "ttl=7d" \
   -F "branch=${BRANCH}" -F "commit_sha=${SHA}" -F "notes=<summary>" \
   -F "file=@./path/to/app-release.apk"
 
-# 3) iOS Ad-Hoc (.ipa; add -F "resign=true" if server zsign is enabled)
-curl -fsS -X POST "${DROPLANE_SERVER}/api/v1/releases" \
-  -H "Authorization: Bearer ${DROPLANE_TOKEN}" \
+# 3) iOS Ad-Hoc (.ipa; add -F "resign=true" only when using a dedicated sign token & server zsign)
+curl -fsS --proto '=https,http' -K "${TMP_DIR}/curl-auth.cfg" -X POST "${DROPLANE_SERVER}/api/v1/releases" \
   -F "kind=ios-adhoc" -F "app=<slug>" -F "ttl=7d" \
   -F "branch=${BRANCH}" -F "commit_sha=${SHA}" -F "notes=<summary>" \
   -F "file=@./path/to/App.ipa"
 
 # 4) iOS TrollStore (.tipa — iOS 14.0–17.0 TrollStore devices ONLY)
-curl -fsS -X POST "${DROPLANE_SERVER}/api/v1/releases" \
-  -H "Authorization: Bearer ${DROPLANE_TOKEN}" \
+curl -fsS --proto '=https,http' -K "${TMP_DIR}/curl-auth.cfg" -X POST "${DROPLANE_SERVER}/api/v1/releases" \
   -F "kind=ios-trollstore" -F "app=<slug>" -F "ttl=7d" \
   -F "branch=${BRANCH}" -F "commit_sha=${SHA}" -F "notes=<summary>" \
   -F "file=@./path/to/App.tipa"
 
-# 5) iOS TestFlight (link registration)
-curl -fsS -X POST "${DROPLANE_SERVER}/api/v1/releases" \
-  -H "Authorization: Bearer ${DROPLANE_TOKEN}" \
+# 5) iOS TestFlight (Apple testflight.apple.com invite URL only)
+curl -fsS --proto '=https,http' -K "${TMP_DIR}/curl-auth.cfg" -X POST "${DROPLANE_SERVER}/api/v1/releases" \
   -H "Content-Type: application/json" \
   -d '{"app":"<slug>","kind":"ios-testflight","version":"1.0.0","build_number":"1","ttl":"14d","notes":"<summary>","external_url":"https://testflight.apple.com/join/<code>"}'
 
 # 6) Combine multiple uploaded release tokens into ONE Multi-OS Smart-Routing Hub (/g/<group_token>):
 #    (Tip: pass -F "silent=true" or "silent":true on steps 1-5 so only the unified group fires a notification)
-curl -fsS -X POST "${DROPLANE_SERVER}/api/v1/groups" \
-  -H "Authorization: Bearer ${DROPLANE_TOKEN}" \
+curl -fsS --proto '=https,http' -K "${TMP_DIR}/curl-auth.cfg" -X POST "${DROPLANE_SERVER}/api/v1/groups" \
   -H "Content-Type: application/json" \
   -d '{"app":"<slug>","version":"1.0.0","notes":"<summary>","tokens":["<tok1>","<tok2>","<tok3>"]}'
 ```
@@ -194,10 +211,10 @@ curl -fsS -X POST "${DROPLANE_SERVER}/api/v1/groups" \
 Parse the JSON response and report clearly:
 1. **Multi-OS Smart-Routing Hub (when a bundle/group was created — show FIRST!)**:
    - **Unified Routing URL**: `urls.group_url` (`.../g/<group_token>`) — any device (iOS 17.1+/27+, legacy iOS 14–17.0 TrollStore, Android, Desktop) automatically gets routed to its compatible install button.
-   - **Universal Hub QR**: `urls.qr_png_url` (`.../qg/<group_token>.png`, plus embed `/tmp/droplane-qr-hub.png` if generated locally).
+   - **Universal Hub QR**: `urls.qr_png_url` (`.../qg/<group_token>.png`, or embed a QR PNG created inside a task-private `mktemp -d` directory and cleaned up after display).
 2. **iOS Direct-Install QR Code (for all iOS releases)**:
    - Remote PNG URL: `urls.qr_install_png_url` (`.../q/<token>.png?target=install`)
-   - Local PNG embed: `/tmp/droplane-qr-ios-install.png` (if generated via `--qr-install-out` / `--qr-ios-out` and supported by the UI)
+   - Local PNG embed: write to a task-private `mktemp -d` file via `--qr-install-out` / `--qr-ios-out` (never a shared predictable `/tmp/droplane-qr-*.png` path) and clean up after display.
    - Encodes `urls.install_url`:
      - `ios-adhoc`: `itms-services://?action=download-manifest&url=...` — iPhone native Camera scans it and shows **"Open in iTunes"** for direct one-tap OTA installation (skips the landing page).
      - `ios-testflight`: `https://testflight.apple.com/join/...` — opens TestFlight directly.

@@ -8,6 +8,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"math/big"
@@ -109,6 +110,86 @@ func multipartUpload(t *testing.T, srv http.Handler, bearer string, fields map[s
 	return rec
 }
 
+func makeMinimalBinaryAXML(pkgName string) []byte {
+	// Build a minimal valid Android binary XML chunk for <manifest package="<pkgName>"></manifest>.
+	stringsList := []string{"manifest", "package", pkgName}
+	var strData bytes.Buffer
+	offsets := make([]uint32, len(stringsList))
+	for i, s := range stringsList {
+		offsets[i] = uint32(strData.Len())
+		b := []byte(s)
+		strData.WriteByte(byte(len(b))) // UTF-16 char len
+		strData.WriteByte(byte(len(b))) // UTF-8 byte len
+		strData.Write(b)
+		strData.WriteByte(0)
+	}
+	for strData.Len()%4 != 0 {
+		strData.WriteByte(0)
+	}
+
+	const spHeaderSize = 28
+	spOffsetsSize := len(stringsList) * 4
+	spTotalSize := spHeaderSize + spOffsetsSize + strData.Len()
+	var sp bytes.Buffer
+	_ = binary.Write(&sp, binary.LittleEndian, uint16(0x0001)) // ResStringPoolChunkType
+	_ = binary.Write(&sp, binary.LittleEndian, uint16(spHeaderSize))
+	_ = binary.Write(&sp, binary.LittleEndian, uint32(spTotalSize))
+	_ = binary.Write(&sp, binary.LittleEndian, uint32(len(stringsList)))
+	_ = binary.Write(&sp, binary.LittleEndian, uint32(0))    // StyleCount
+	_ = binary.Write(&sp, binary.LittleEndian, uint32(1<<8)) // UTF8Flag
+	_ = binary.Write(&sp, binary.LittleEndian, uint32(spHeaderSize+spOffsetsSize))
+	_ = binary.Write(&sp, binary.LittleEndian, uint32(0)) // StylesStart
+	for _, off := range offsets {
+		_ = binary.Write(&sp, binary.LittleEndian, off)
+	}
+	sp.Write(strData.Bytes())
+
+	// StartElement: <manifest package="<pkgName>">
+	var startEl bytes.Buffer
+	const startSize = 16 + 20 + 20                                  // ResXMLTreeNode(16) + ResXMLTreeAttrExt(20) + 1*ResXMLTreeAttribute(20)
+	_ = binary.Write(&startEl, binary.LittleEndian, uint16(0x0102)) // ResXMLStartElementType
+	_ = binary.Write(&startEl, binary.LittleEndian, uint16(16))
+	_ = binary.Write(&startEl, binary.LittleEndian, uint32(startSize))
+	_ = binary.Write(&startEl, binary.LittleEndian, uint32(1))          // LineNumber
+	_ = binary.Write(&startEl, binary.LittleEndian, uint32(0xFFFFFFFF)) // Comment
+	_ = binary.Write(&startEl, binary.LittleEndian, uint32(0xFFFFFFFF)) // NS
+	_ = binary.Write(&startEl, binary.LittleEndian, uint32(0))          // Name = "manifest"
+	_ = binary.Write(&startEl, binary.LittleEndian, uint16(20))         // AttributeStart
+	_ = binary.Write(&startEl, binary.LittleEndian, uint16(20))         // AttributeSize
+	_ = binary.Write(&startEl, binary.LittleEndian, uint16(1))          // AttributeCount
+	_ = binary.Write(&startEl, binary.LittleEndian, uint16(0))          // IDIndex
+	_ = binary.Write(&startEl, binary.LittleEndian, uint16(0))          // ClassIndex
+	_ = binary.Write(&startEl, binary.LittleEndian, uint16(0))          // StyleIndex
+	// Attribute 0: package="<pkgName>"
+	_ = binary.Write(&startEl, binary.LittleEndian, uint32(0xFFFFFFFF)) // NS
+	_ = binary.Write(&startEl, binary.LittleEndian, uint32(1))          // Name = "package"
+	_ = binary.Write(&startEl, binary.LittleEndian, uint32(2))          // RawValue = pkgName
+	_ = binary.Write(&startEl, binary.LittleEndian, uint16(8))          // ResValue.Size
+	_ = binary.Write(&startEl, binary.LittleEndian, uint8(0))           // ResValue.Res0
+	_ = binary.Write(&startEl, binary.LittleEndian, uint8(0x03))        // TypeString
+	_ = binary.Write(&startEl, binary.LittleEndian, uint32(2))          // Data = pkgName
+
+	// EndElement: </manifest>
+	var endEl bytes.Buffer
+	_ = binary.Write(&endEl, binary.LittleEndian, uint16(0x0103)) // ResXMLEndElementType
+	_ = binary.Write(&endEl, binary.LittleEndian, uint16(16))
+	_ = binary.Write(&endEl, binary.LittleEndian, uint32(24))
+	_ = binary.Write(&endEl, binary.LittleEndian, uint32(2))
+	_ = binary.Write(&endEl, binary.LittleEndian, uint32(0xFFFFFFFF))
+	_ = binary.Write(&endEl, binary.LittleEndian, uint32(0xFFFFFFFF))
+	_ = binary.Write(&endEl, binary.LittleEndian, uint32(0)) // "manifest"
+
+	total := 8 + sp.Len() + startEl.Len() + endEl.Len()
+	var out bytes.Buffer
+	_ = binary.Write(&out, binary.LittleEndian, uint16(0x0003)) // ResXMLChunkType
+	_ = binary.Write(&out, binary.LittleEndian, uint16(8))
+	_ = binary.Write(&out, binary.LittleEndian, uint32(total))
+	out.Write(sp.Bytes())
+	out.Write(startEl.Bytes())
+	out.Write(endEl.Bytes())
+	return out.Bytes()
+}
+
 func makeSyntheticIPA(t *testing.T, withAdHoc bool) []byte {
 	t.Helper()
 	infoBytes, _ := plist.Marshal(map[string]any{
@@ -129,6 +210,7 @@ func makeSyntheticIPA(t *testing.T, withAdHoc bool) []byte {
 			"ProvisionedDevices": []string{"00008110-AAAA1111", "00008110-BBBB2222"},
 		}, plist.XMLFormat, "  ")
 		files["Payload/TestIOS.app/embedded.mobileprovision"] = append([]byte("CMS"), provXML...)
+		files["Payload/TestIOS.app/_CodeSignature/CodeResources"] = []byte("<plist/>")
 	}
 	return makeZipBytes(t, files)
 }
@@ -373,10 +455,12 @@ func TestAllMobileModes_Android_AdHoc_TrollStore_TestFlight(t *testing.T) {
 		t.Fatalf("TrollStore HEAD failed: %d", headRec.Code)
 	}
 
-	// 3. Android APK
+	// 3. Android APK (valid minimal binary AXML manifest + v1 signature entries)
 	apkBytes := makeZipBytes(t, map[string][]byte{
-		"AndroidManifest.xml": []byte("placeholder-manifest"),
-		"META-INF/CERT.RSA":   []byte("sig"),
+		"AndroidManifest.xml":  makeMinimalBinaryAXML("com.example.android"),
+		"META-INF/MANIFEST.MF": []byte("Manifest-Version: 1.0\r\n"),
+		"META-INF/CERT.SF":     []byte("Signature-Version: 1.0\r\n"),
+		"META-INF/CERT.RSA":    []byte("sig"),
 	})
 	apkRec := multipartUpload(t, srv, "admin-secret-token-0123456789", map[string]string{
 		"app": "my-android", "kind": "android", "version": "3.0.1", "build_number": "301", "bundle_id": "com.example.android",
@@ -523,11 +607,11 @@ func TestMultiPlatformReleaseGroupAndOSRouting(t *testing.T) {
 
 	// Create unified group using upload-only token (least privilege supported)
 	grpPayload, _ := json.Marshal(map[string]any{
-		"app":     "omni",
+		"app":      "omni",
 		"app_name": "OmniApp",
-		"version": "2.0.0",
-		"notes":   "All platforms",
-		"tokens":  []string{adhocRel.Token, trollRel.Token, wRel.Token},
+		"version":  "2.0.0",
+		"notes":    "All platforms",
+		"tokens":   []string{adhocRel.Token, trollRel.Token, wRel.Token},
 	})
 	gReq := httptest.NewRequest(http.MethodPost, "/api/v1/groups", bytes.NewReader(grpPayload))
 	gReq.Header.Set("Content-Type", "application/json")
@@ -622,8 +706,10 @@ func TestAdminConsoleInventoryAndCleanupFlows(t *testing.T) {
 	a3 := uploadWeb("alpha", "1.2.0", "latest web")
 
 	apkBytes := makeZipBytes(t, map[string][]byte{
-		"AndroidManifest.xml": []byte("manifest"),
-		"META-INF/CERT.RSA":   []byte("sig"),
+		"AndroidManifest.xml":  makeMinimalBinaryAXML("com.alpha.app"),
+		"META-INF/MANIFEST.MF": []byte("Manifest-Version: 1.0\r\n"),
+		"META-INF/CERT.SF":     []byte("Signature-Version: 1.0\r\n"),
+		"META-INF/CERT.RSA":    []byte("sig"),
 	})
 	apkRec := multipartUpload(t, srv, "admin-secret-token-0123456789", map[string]string{
 		"app": "alpha", "kind": "android", "version": "1.2.0", "silent": "true",
@@ -851,10 +937,10 @@ func TestAdminStandaloneAuth2FAAndOIDCFlows(t *testing.T) {
 		t.Fatal(err)
 	}
 	var (
-		idpSrv     *httptest.Server
-		lastNonce  string
-		idpGroups  = []string{"droplane-admins"}
-		nowRef     *time.Time
+		idpSrv    *httptest.Server
+		lastNonce string
+		idpGroups = []string{"droplane-admins"}
+		nowRef    *time.Time
 	)
 	idpSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -1054,10 +1140,30 @@ func TestAdminStandaloneAuth2FAAndOIDCFlows(t *testing.T) {
 		t.Fatalf("expected admin session after valid 2FA code, loc=%s", verify2FARec.Header().Get("Location"))
 	}
 
-	// Verify recovery code also unlocks 2FA (and is consumed one-time)
+	// Reusing the already-consumed 2FA challenge cookie must be rejected!
+	reuseChReq := httptest.NewRequest(http.MethodPost, "/admin/login/2fa", strings.NewReader(url.Values{"code": {recoveryCode0}}.Encode()))
+	reuseChReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reuseChReq.AddCookie(chCookie)
+	reuseChRec := httptest.NewRecorder()
+	srv.ServeHTTP(reuseChRec, reuseChReq)
+	if findCookie(reuseChRec.Result().Cookies(), "droplane_admin") != nil {
+		t.Fatal("consumed 2FA challenge cookie must not be reusable")
+	}
+
+	// Obtain a fresh 2FA challenge and verify recovery code unlocks 2FA (and is consumed one-time)
+	pwReq2 := httptest.NewRequest(http.MethodPost, "/admin/login", strings.NewReader(url.Values{
+		"mode": {"password"}, "username": {"opsadmin"}, "password": {"SuperStrong!Pass2026"},
+	}.Encode()))
+	pwReq2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	pwRec2 := httptest.NewRecorder()
+	srv.ServeHTTP(pwRec2, pwReq2)
+	chCookie2 := findCookie(pwRec2.Result().Cookies(), "droplane_2fa")
+	if chCookie2 == nil {
+		t.Fatal("expected second droplane_2fa challenge cookie")
+	}
 	recLoginReq := httptest.NewRequest(http.MethodPost, "/admin/login/2fa", strings.NewReader(url.Values{"code": {recoveryCode0}}.Encode()))
 	recLoginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	recLoginReq.AddCookie(chCookie)
+	recLoginReq.AddCookie(chCookie2)
 	recLoginRec := httptest.NewRecorder()
 	srv.ServeHTTP(recLoginRec, recLoginReq)
 	if findCookie(recLoginRec.Result().Cookies(), "droplane_admin") == nil {

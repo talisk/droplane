@@ -27,8 +27,12 @@ func NormalizePNG(data []byte) ([]byte, error) {
 		return nil, fmt.Errorf("not a png")
 	}
 	if !IsCgBIPNG(data) {
-		if _, err := png.DecodeConfig(bytes.NewReader(data)); err != nil {
+		cfg, err := png.DecodeConfig(bytes.NewReader(data))
+		if err != nil {
 			return nil, err
+		}
+		if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxIconDimension || cfg.Height > maxIconDimension || int64(cfg.Width)*int64(cfg.Height) > maxIconPixels {
+			return nil, fmt.Errorf("png dimensions %dx%d exceed limit", cfg.Width, cfg.Height)
 		}
 		return data, nil
 	}
@@ -64,13 +68,16 @@ func decodeCgBIPNG(data []byte) ([]byte, error) {
 			bitDepth = payload[8]
 			colorType = payload[9]
 			interlace := payload[12]
-			if width <= 0 || height <= 0 || width > 4096 || height > 4096 {
+			if width <= 0 || height <= 0 || width > maxIconDimension || height > maxIconDimension || int64(width)*int64(height) > maxIconPixels {
 				return nil, fmt.Errorf("unsupported CgBI dimensions %dx%d", width, height)
 			}
 			if bitDepth != 8 || (colorType != 6 && colorType != 2) || interlace != 0 {
 				return nil, fmt.Errorf("unsupported CgBI format depth=%d color=%d interlace=%d", bitDepth, colorType, interlace)
 			}
 		case "IDAT":
+			if idat.Len()+len(payload) > 4<<20 {
+				return nil, fmt.Errorf("CgBI IDAT exceeds size limit")
+			}
 			idat.Write(payload)
 		case "IEND":
 			off = len(data)

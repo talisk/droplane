@@ -2,20 +2,24 @@ package cli
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/BurntSushi/toml"
 	"gopkg.in/yaml.v3"
+
+	"github.com/talisk/droplane/internal/auth"
 )
 
 // GlobalConfig is stored privately at ~/.config/droplane/config.toml (mode 0600).
 type GlobalConfig struct {
-	Server     string    `toml:"server"`
-	Token      string    `toml:"token"`
-	DefaultTTL string    `toml:"default_ttl"`
-	IOS        IOSConfig `toml:"ios"`
+	Server      string    `toml:"server"`
+	Token       string    `toml:"token"`
+	TokenOrigin string    `toml:"-"` // canonical origin to which Token is bound
+	DefaultTTL  string    `toml:"default_ttl"`
+	IOS         IOSConfig `toml:"ios"`
 }
 
 // IOSConfig holds private local macOS signing defaults (never committed to repos).
@@ -61,7 +65,104 @@ func DefaultConfigPath() string {
 	return filepath.Join(home, ".config", "droplane", "config.toml")
 }
 
-// LoadGlobalConfig loads ~/.config/droplane/config.toml and applies DROPLANE_* env overrides.
+// CanonicalOrigin normalizes an http(s) URL into "scheme://host:port" for strict token binding.
+func CanonicalOrigin(rawURL string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" || u.User != nil {
+		return "", fmt.Errorf("invalid server URL %q", rawURL)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return "", fmt.Errorf("server URL must use https (or http on loopback): %q", rawURL)
+	}
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return scheme + "://" + host + ":" + port, nil
+}
+
+// ValidateClientServerURL verifies the Droplane server URL uses HTTPS for all non-loopback hosts.
+func ValidateClientServerURL(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" || u.User != nil {
+		return fmt.Errorf("invalid server URL %q", rawURL)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "https":
+		return nil
+	case "http":
+		if !auth.IsLoopbackHost(u.Hostname()) {
+			return fmt.Errorf("refusing insecure http:// server URL for non-loopback host %q; use https://", u.Host)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported server URL scheme %q (expected https)", u.Scheme)
+	}
+}
+
+func isPlaceholderToken(tok string) bool {
+	lower := strings.ToLower(strings.TrimSpace(tok))
+	for _, pat := range []string{"replace-with", "replace_with", "changeme", "your-token", "your_token", "<token>", "placeholder"} {
+		if strings.Contains(lower, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+// ResolveServerAndToken validates server transport security and prevents silently sending
+// a configured token to a different server origin when --server or DROPLANE_SERVER changes.
+func ResolveServerAndToken(gcfg GlobalConfig, serverFlag, tokenFlag string) (string, string, error) {
+	serverURL := strings.TrimRight(strings.TrimSpace(serverFlag), "/")
+	if serverURL == "" {
+		serverURL = strings.TrimRight(strings.TrimSpace(gcfg.Server), "/")
+	}
+	if serverURL == "" {
+		return "", "", fmt.Errorf("--server (or ~/.config/droplane/config.toml) is required")
+	}
+	if err := ValidateClientServerURL(serverURL); err != nil {
+		return "", "", err
+	}
+	targetOrigin, err := CanonicalOrigin(serverURL)
+	if err != nil {
+		return "", "", err
+	}
+
+	if tok := strings.TrimSpace(tokenFlag); tok != "" {
+		if isPlaceholderToken(tok) {
+			return "", "", fmt.Errorf("refusing placeholder token; provide a real Droplane token")
+		}
+		return serverURL, tok, nil
+	}
+
+	tok := strings.TrimSpace(gcfg.Token)
+	if tok == "" {
+		return "", "", fmt.Errorf("--token (or matching DROPLANE_TOKEN / ~/.config/droplane/config.toml) is required")
+	}
+	if isPlaceholderToken(tok) {
+		return "", "", fmt.Errorf("configured token appears to be a placeholder; replace it with a real Droplane token")
+	}
+	if gcfg.TokenOrigin == "" {
+		return "", "", fmt.Errorf("refusing to send implicit token without a bound server origin; set server in config/DROPLANE_SERVER or pass --token explicitly")
+	}
+	if gcfg.TokenOrigin != targetOrigin {
+		return "", "", fmt.Errorf("refusing to send token bound to %s to a different server origin %s; pass --token explicitly", gcfg.TokenOrigin, targetOrigin)
+	}
+	return serverURL, tok, nil
+}
+
+// LoadGlobalConfig loads ~/.config/droplane/config.toml and applies DROPLANE_* env overrides
+// while preserving strict origin binding for tokens loaded from config.toml.
 func LoadGlobalConfig(path string) (GlobalConfig, error) {
 	if path == "" {
 		path = DefaultConfigPath()
@@ -75,12 +176,40 @@ func LoadGlobalConfig(path string) (GlobalConfig, error) {
 		return cfg, err
 	}
 
-	if v := strings.TrimSpace(os.Getenv("DROPLANE_SERVER")); v != "" {
-		cfg.Server = v
+	fileServer := strings.TrimRight(strings.TrimSpace(cfg.Server), "/")
+	fileToken := strings.TrimSpace(cfg.Token)
+	var fileOrigin string
+	if fileServer != "" {
+		if orig, err := CanonicalOrigin(fileServer); err == nil {
+			fileOrigin = orig
+		}
 	}
-	if v := strings.TrimSpace(os.Getenv("DROPLANE_TOKEN")); v != "" {
-		cfg.Token = v
+	if fileToken != "" && fileOrigin != "" {
+		cfg.TokenOrigin = fileOrigin
 	}
+
+	envServer := strings.TrimRight(strings.TrimSpace(os.Getenv("DROPLANE_SERVER")), "/")
+	envToken := strings.TrimSpace(os.Getenv("DROPLANE_TOKEN"))
+
+	if envServer != "" {
+		cfg.Server = envServer
+	}
+	if envToken != "" {
+		cfg.Token = envToken
+		if orig, err := CanonicalOrigin(cfg.Server); err == nil {
+			cfg.TokenOrigin = orig
+		} else {
+			cfg.TokenOrigin = ""
+		}
+	} else if envServer != "" && fileToken != "" {
+		// DROPLANE_SERVER changed the target server without DROPLANE_TOKEN: only keep the file token
+		// if the canonical origin matches the config file's server origin.
+		if envOrig, err := CanonicalOrigin(envServer); err != nil || fileOrigin == "" || envOrig != fileOrigin {
+			cfg.Token = ""
+			cfg.TokenOrigin = fileOrigin
+		}
+	}
+
 	if v := strings.TrimSpace(os.Getenv("DROPLANE_DEFAULT_TTL")); v != "" {
 		cfg.DefaultTTL = v
 	}
@@ -138,8 +267,8 @@ func WriteGlobalTemplate(path string, force bool) error {
 		return err
 	}
 	const tpl = `# Droplane local CLI configuration (keep mode 0600, never commit to Git)
-server = "https://drop.example.com"
-token = "replace-with-your-upload-or-admin-token"
+server = "" # e.g. https://drop.example.com (HTTPS required for remote servers)
+token = ""  # paste your upload-only or admin Bearer token here
 default_ttl = "7d"
 
 [ios]

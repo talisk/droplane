@@ -80,7 +80,9 @@
           <a class="btn btn-primary" href="{{.InstallHref}}">{{template "ico-install"}}<span>在 TrollStore 中一键安装</span></a>
           <a class="btn btn-secondary" href="{{.URLs.DownloadURL}}">{{template "ico-download"}}<span>直接下载安装包（分享至 TrollStore 导入）</span></a>
         {{else if .IsTF}}
-          <a class="btn btn-primary" href="{{.InstallHref}}" target="_blank" rel="noopener noreferrer">{{template "ico-external"}}<span>在 TestFlight 中打开安装</span></a>
+          {{if .URLs.InstallURL}}
+            <a class="btn btn-primary" href="{{.InstallHref}}" target="_blank" rel="noopener noreferrer">{{template "ico-external"}}<span>在 TestFlight 中打开安装</span></a>
+          {{end}}
           <a class="btn btn-secondary" href="https://apps.apple.com/app/testflight/id899247664" target="_blank" rel="noopener noreferrer">{{template "ico-download"}}<span>尚未安装 TestFlight？前往 App Store 获取</span></a>
         {{end}}
       </div>
@@ -172,8 +174,14 @@
         {{end}}
         {{if .Release.Meta.SignType}}
         <div class="meta-item">
-          <div class="meta-label">签名类型</div>
-          <div class="meta-val">{{.Release.Meta.SignType}}</div>
+          <div class="meta-label">签名与发布者校验</div>
+          <div class="meta-val">
+            {{if .Release.Meta.SignVerified}}
+              <span class="verified-inline">{{template "ico-shield-check"}}<span>{{.Release.Meta.SignType}}{{if hasPrefix .Release.Meta.SignDetail "apksigner-verified-trusted:"}} · 已验签（发布者符合白名单）{{else}} · 已验签（未配置发布者白名单）{{end}}</span></span>
+            {{else}}
+              {{.Release.Meta.SignType}}{{if and (ne .Release.Meta.SignType "unsigned") (ne .Release.Meta.SignType "testflight") (ne .Release.Meta.SignType "trollstore")}} · 仅检测到标记（未验签）{{end}}
+            {{end}}
+          </div>
         </div>
         {{end}}
         {{if .Release.Meta.MinOSVersion}}

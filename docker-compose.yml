@@ -1,13 +1,12 @@
 # Droplane Docker Compose deployment template.
-# Copy deploy/env.example to .env, fill in DROPLANE_BASE_URL and DROPLANE_ADMIN_TOKEN,
-# then run: docker compose up -d
+# Copy deploy/env.example to .env, generate a random DROPLANE_ADMIN_TOKEN (`openssl rand -hex 24`),
+# set DROPLANE_BASE_URL, then run: docker compose up -d
 #
 # Supports all deployment topologies:
-#   - Single-domain (leave DROPLANE_PREVIEW_DOMAIN empty -> /w/<token>/ previews)
-#   - Wildcard Web preview domain (set DROPLANE_PREVIEW_DOMAIN=p.example.com)
+#   - Wildcard Web preview domain (recommended: set DROPLANE_PREVIEW_DOMAIN=p.example.com)
+#   - Single-domain (leave DROPLANE_PREVIEW_DOMAIN empty -> sandboxed /w/<token>/ previews)
 #   - Standalone Account + TOTP 2FA (configure in /admin/security or via env vars)
-#   - Self-hosted OIDC SSO (authentik / Authelia / Keycloak / Pocket ID)
-#   - Hybrid Dual-Mode (Private LAN/Tailnet OIDC SSO + Public Standalone 2FA)
+#   - Self-hosted OIDC SSO (hybrid or enforced DROPLANE_ADMIN_OIDC_ONLY=true)
 
 services:
   droplane:
@@ -20,19 +19,24 @@ services:
       DROPLANE_BASE_URL: "${DROPLANE_BASE_URL:-https://drop.example.com}"
       DROPLANE_PREVIEW_DOMAIN: "${DROPLANE_PREVIEW_DOMAIN:-}"
       DROPLANE_DATA_DIR: "/data"
-      # Default true when published on 127.0.0.1 behind a reverse proxy (Caddy/Nginx/Traefik/CF Tunnel).
-      # Set to false if exposing Droplane directly without a trusted proxy.
+      # Reverse proxy trust: Droplane trusts forwarded headers ONLY from loopback peers by default.
+      # When running behind a Docker bridge or reverse proxy container/VM, set DROPLANE_TRUSTED_PROXY_CIDRS
+      # explicitly to your proxy peer IP/CIDR (e.g. 172.18.0.1/32 or 127.0.0.1/32).
       DROPLANE_TRUST_PROXY: "${DROPLANE_TRUST_PROXY:-true}"
+      DROPLANE_TRUSTED_PROXY_CIDRS: "${DROPLANE_TRUSTED_PROXY_CIDRS:-}"
 
-      # API / CLI tokens
+      # API / CLI tokens (all unique >= 16-char random secrets)
       DROPLANE_ADMIN_TOKEN: "${DROPLANE_ADMIN_TOKEN:?set DROPLANE_ADMIN_TOKEN in .env}"
       DROPLANE_UPLOAD_TOKENS: "${DROPLANE_UPLOAD_TOKENS:-}"
+      DROPLANE_SIGN_TOKENS: "${DROPLANE_SIGN_TOKENS:-}"
+      DROPLANE_DATA_ENCRYPTION_KEY: "${DROPLANE_DATA_ENCRYPTION_KEY:-}"
 
       # Standalone Admin Console Account & Session Policy (optional; can also be managed in /admin/security)
       DROPLANE_ADMIN_USERNAME: "${DROPLANE_ADMIN_USERNAME:-}"
       DROPLANE_ADMIN_PASSWORD: "${DROPLANE_ADMIN_PASSWORD:-}"
       DROPLANE_ADMIN_PASSWORD_HASH: "${DROPLANE_ADMIN_PASSWORD_HASH:-}"
       DROPLANE_ADMIN_ALLOW_TOKEN_LOGIN: "${DROPLANE_ADMIN_ALLOW_TOKEN_LOGIN:-}"
+      DROPLANE_ADMIN_OIDC_ONLY: "${DROPLANE_ADMIN_OIDC_ONLY:-false}"
       DROPLANE_ADMIN_SESSION_TTL: "${DROPLANE_ADMIN_SESSION_TTL:-7d}"
 
       # Self-Hosted OIDC SSO (optional; e.g. authentik, Authelia, Keycloak, Pocket ID)
@@ -54,16 +58,26 @@ services:
       DROPLANE_MAX_WEB_MB: "${DROPLANE_MAX_WEB_MB:-256}"
       DROPLANE_MAX_WEB_FILES: "${DROPLANE_MAX_WEB_FILES:-5000}"
       DROPLANE_MAX_STORAGE_GB: "${DROPLANE_MAX_STORAGE_GB:-15}"
+      DROPLANE_MIN_FREE_DISK_MB: "${DROPLANE_MIN_FREE_DISK_MB:-256}"
       DROPLANE_MAX_RELEASES_PER_APP: "${DROPLANE_MAX_RELEASES_PER_APP:-20}"
+      DROPLANE_MAX_CONCURRENT_UPLOADS: "${DROPLANE_MAX_CONCURRENT_UPLOADS:-4}"
       DROPLANE_GC_INTERVAL: "${DROPLANE_GC_INTERVAL:-10m}"
 
-      # Notifications & optional server-side zsign
+      # Notifications, optional APK verification, & optional server-side zsign
       DROPLANE_WEBHOOK_URL: "${DROPLANE_WEBHOOK_URL:-}"
       DROPLANE_BARK_URL: "${DROPLANE_BARK_URL:-}"
+      DROPLANE_APKSIGNER_BIN: "${DROPLANE_APKSIGNER_BIN:-}"
+      DROPLANE_APK_ALLOWED_SIGNER_SHA256: "${DROPLANE_APK_ALLOWED_SIGNER_SHA256:-}"
+      DROPLANE_APK_REQUIRE_VERIFIED_SIGNATURE: "${DROPLANE_APK_REQUIRE_VERIFIED_SIGNATURE:-false}"
       DROPLANE_ZSIGN_BIN: "${DROPLANE_ZSIGN_BIN:-}"
       DROPLANE_ZSIGN_P12: "${DROPLANE_ZSIGN_P12:-}"
+      DROPLANE_ZSIGN_CERT: "${DROPLANE_ZSIGN_CERT:-}"
       DROPLANE_ZSIGN_P12_PASSWORD: "${DROPLANE_ZSIGN_P12_PASSWORD:-}"
       DROPLANE_ZSIGN_PROVISION: "${DROPLANE_ZSIGN_PROVISION:-}"
+      DROPLANE_ZSIGN_ALLOWED_APPS: "${DROPLANE_ZSIGN_ALLOWED_APPS:-}"
+      DROPLANE_ZSIGN_ALLOWED_BUNDLE_IDS: "${DROPLANE_ZSIGN_ALLOWED_BUNDLE_IDS:-}"
+      DROPLANE_ZSIGN_ALLOWED_TEAM_IDS: "${DROPLANE_ZSIGN_ALLOWED_TEAM_IDS:-}"
+      DROPLANE_ZSIGN_APP_BUNDLES: "${DROPLANE_ZSIGN_APP_BUNDLES:-}"
     volumes:
       - droplane_data:/data
       # Optional: mount a private/homelab root CA PEM and set DROPLANE_OIDC_CA_FILE=/etc/droplane/ca.pem

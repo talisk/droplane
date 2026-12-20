@@ -16,17 +16,17 @@ Designed as a **single Go binary** with pure-Go SQLite, embedded Web UI, zero ex
 
 | Artifact Mode | Input | Signing / Processing | Public QA Experience |
 | --- | --- | --- | --- |
-| **Web Preview** (`web`) | `dist/` directory or `.zip` | Auto-packs dir (skips `.env*`, `.git`, `node_modules`), Zip Slip & zip-bomb safe extraction, SPA fallback | Wildcard subdomain (`https://<token>.p.example.com/`) for zero-config root-path SPAs & full origin isolation (plus `/w/<token>/` fallback) |
-| **Android** (`android`) | `.apk` | Parses `AndroidManifest.xml` (package, versionName/Code, min/target SDK, icon) + v1/v2/v3 signature check | Mobile landing page + QR code + direct APK download + in-app browser guard |
+| **Web Preview** (`web`) | `dist/` directory or `.zip` | Auto-packs explicit build dir (skips dotfiles/keys/DBs, inspects `.zip` before upload), Zip Slip & zip-bomb safe `os.Root` extraction, SPA fallback | Wildcard subdomain (`https://<token>.p.example.com/`) with main-origin `/w/` blocked for full origin isolation (or CSP-sandboxed `/w/<token>/` in single-domain mode) |
+| **Android** (`android`) | `.apk` | Parses binary `AndroidManifest.xml` (package, versionName/Code, min/target SDK, bounded icon) + v1/v2/v3 marker detection (optional `apksigner` verification & publisher pinning) | Mobile landing page (clearly separating unverified markers vs verified signatures) + QR code + direct APK download + in-app browser guard |
 | **iOS Ad-Hoc** (`ios-adhoc`) | `.xcarchive`, `.ipa`, `.app` | Auto-exports/signs natively on macOS (`xcodebuild`/`codesign`), or optional Linux server `zsign` (MIT); parses `Info.plist` & `embedded.mobileprovision` | `itms-services://` OTA one-tap install, dynamic `manifest.plist`, masked authorized UDID list, iOS 16+ Developer Mode guide |
 | **iOS TrollStore** (`ios-trollstore`) | `.xcarchive`, `.ipa`, `.tipa`, `.app` | Strips expiring `embedded.mobileprovision`, preserves entitlements, ad-hoc signs (`codesign -s -` / `ldid`), outputs `.tipa` | One-tap `apple-magnifier://install?url=...` button + direct `.tipa` download fallback |
 | **iOS TestFlight** (`ios-testflight`) | `.xcarchive`, `.ipa`, or link | Exports & uploads via `xcrun altool` using App Store Connect API `.p8` key, registers unified release card | Unified landing page & QR code redirecting straight to TestFlight |
 
 ### Security & Lifecycle by Default
-- **Unguessable tokens**: 130-bit cryptographically random lowercase base32 tokens (safe for both URLs and DNS subdomains).
-- **Zero public enumeration**: `/` and unknown paths return `404`. All public pages send `X-Robots-Tag: noindex, nofollow, noarchive` and `Referrer-Policy: no-referrer`.
-- **Origin isolation**: Web previews served on `*.<preview-domain>` can never access the primary domain's `/admin` session cookies or API.
-- **Separated tokens**: Distinct `DROPLANE_ADMIN_TOKEN` (full admin & `/admin` console) and optional upload-only `DROPLANE_UPLOAD_TOKENS`.
+- **Unguessable tokens**: 128-bit cryptographically random tokens encoded as 26-character lowercase Base32 (safe for both URLs and DNS subdomains).
+- **Zero public enumeration**: `/` and unknown paths return `404`. All token-gated public responses send `X-Robots-Tag: noindex, nofollow, noarchive`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`.
+- **Origin isolation**: When `DROPLANE_PREVIEW_DOMAIN` is configured, Web previews run exclusively on `*.<preview-domain>` and primary-domain `/w/*` requests are refused (`404`); in single-domain mode, `/w/<token>/` enforces an opaque-origin CSP sandbox.
+- **Separated & project-scoped tokens**: Distinct `DROPLANE_ADMIN_TOKEN` (full admin & read/list/revoke API), write-only `DROPLANE_UPLOAD_TOKENS` (supports `app1+app2:secret` project scoping; cannot read releases/groups or invoke server resigning), and dedicated `DROPLANE_SIGN_TOKENS` for server-side `zsign`.
 - **Automatic TTL & disk quota GC**: Releases expire automatically (`--ttl 24h`, `7d`, `30d`, `never`), per-app retention trims old builds, and global storage caps prevent VPS disk exhaustion.
 - **Notifications**: Built-in generic JSON Webhook and **Bark** push notification support.
 

@@ -17,6 +17,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -144,14 +145,81 @@ type jwkKey struct {
 	Y   string `json:"y"`
 }
 
+// IsLoopbackHost reports whether host (hostname or IP literal without port) is a loopback address.
+func IsLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	if h == "localhost" {
+		return true
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+// ValidateOIDCEndpointURL verifies that an OIDC issuer or discovered endpoint URL is valid
+// and enforces HTTPS for all non-loopback hosts (and whenever requireHTTPS is true).
+func ValidateOIDCEndpointURL(raw string, requireHTTPS bool) error {
+	trimmed := strings.TrimSpace(raw)
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || u.User != nil {
+		return fmt.Errorf("invalid URL %q", raw)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "https":
+		return nil
+	case "http":
+		if requireHTTPS || !IsLoopbackHost(u.Hostname()) {
+			return fmt.Errorf("URL must use https for non-loopback host: %q", u.Host)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported URL scheme %q", u.Scheme)
+	}
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if !strings.EqualFold(a.Scheme, b.Scheme) {
+		return false
+	}
+	hostA, hostB := strings.ToLower(a.Hostname()), strings.ToLower(b.Hostname())
+	if hostA != hostB {
+		return false
+	}
+	portA, portB := a.Port(), b.Port()
+	if portA == "" {
+		if strings.EqualFold(a.Scheme, "https") {
+			portA = "443"
+		} else {
+			portA = "80"
+		}
+	}
+	if portB == "" {
+		if strings.EqualFold(b.Scheme, "https") {
+			portB = "443"
+		} else {
+			portB = "80"
+		}
+	}
+	return portA == portB
+}
+
 // NewOIDCClient validates config and constructs an OIDC client.
 func NewOIDCClient(cfg OIDCConfig) (*OIDCClient, error) {
 	if !cfg.Enabled() {
 		return nil, fmt.Errorf("oidc issuer and client_id are required")
 	}
-	parsed, err := url.Parse(strings.TrimSpace(cfg.Issuer))
-	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
-		return nil, fmt.Errorf("invalid DROPLANE_OIDC_ISSUER %q", cfg.Issuer)
+	if err := ValidateOIDCEndpointURL(cfg.Issuer, false); err != nil {
+		return nil, fmt.Errorf("invalid DROPLANE_OIDC_ISSUER: %w", err)
+	}
+	if strings.TrimSpace(cfg.RedirectURL) != "" {
+		if err := ValidateOIDCEndpointURL(cfg.RedirectURL, false); err != nil {
+			return nil, fmt.Errorf("invalid DROPLANE_OIDC_REDIRECT_URL: %w", err)
+		}
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
@@ -178,9 +246,36 @@ func NewOIDCClient(cfg OIDCConfig) (*OIDCClient, error) {
 			Transport: tr,
 		}
 	}
+	// Always wrap HTTPClient with a strict redirect policy:
+	// - Never follow redirects on non-GET requests (token exchange carries client_secret/code/verifier in body).
+	// - Never follow redirects when Authorization header is present (UserInfo bearer token).
+	// - Never allow HTTPS->HTTP downgrades or cross-origin redirects even on discovery/JWKS GETs.
+	wrappedHC := *hc
+	wrappedHC.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 3 {
+			return fmt.Errorf("too many oidc redirects")
+		}
+		prev := via[len(via)-1]
+		if prev.Method != http.MethodGet || req.Method != http.MethodGet {
+			return fmt.Errorf("refusing redirect on non-GET oidc request")
+		}
+		if prev.Header.Get("Authorization") != "" || req.Header.Get("Authorization") != "" {
+			return fmt.Errorf("refusing redirect on authenticated oidc request")
+		}
+		if strings.EqualFold(prev.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+			return fmt.Errorf("refusing https to http redirect")
+		}
+		if err := ValidateOIDCEndpointURL(req.URL.String(), false); err != nil {
+			return fmt.Errorf("refusing redirect to unsafe endpoint: %w", err)
+		}
+		if !sameOrigin(prev.URL, req.URL) {
+			return fmt.Errorf("refusing cross-origin oidc redirect")
+		}
+		return nil
+	}
 	return &OIDCClient{
 		cfg:        cfg,
-		httpClient: hc,
+		httpClient: &wrappedHC,
 	}, nil
 }
 
@@ -278,10 +373,13 @@ func (c *OIDCClient) ExchangeAndVerify(ctx context.Context, code, codeVerifier, 
 		return nil, err
 	}
 
-	// Best-effort UserInfo enrichment for providers (including authentik) that place
+	// UserInfo enrichment for providers (including authentik) that place
 	// groups/email/preferred_username in UserInfo rather than solely in id_token.
+	// Per OIDC Core §5.3.2, a UserInfo response with a missing or mismatched sub MUST be rejected.
 	if doc.UserInfoEndpoint != "" && tokResp.AccessToken != "" {
-		c.enrichFromUserInfo(ctx, doc.UserInfoEndpoint, tokResp.AccessToken, id)
+		if err := c.enrichFromUserInfo(ctx, doc.UserInfoEndpoint, tokResp.AccessToken, id); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := c.Authorize(id); err != nil {
@@ -291,27 +389,34 @@ func (c *OIDCClient) ExchangeAndVerify(ctx context.Context, code, codeVerifier, 
 }
 
 // Authorize checks an already-verified OIDCIdentity against configured allowlists.
+// Per OIDC Core §5.7, subject matching binds strictly to exact (iss, sub) without
+// matching mutable preferred_username, and email matching requires explicit email_verified=true.
 func (c *OIDCClient) Authorize(id *OIDCIdentity) error {
 	if id == nil || strings.TrimSpace(id.Subject) == "" {
 		return fmt.Errorf("missing oidc subject")
+	}
+	wantIss := strings.TrimSpace(c.cfg.Issuer)
+	gotIss := strings.TrimSpace(id.Issuer)
+	if gotIss == "" || subtle.ConstantTimeCompare([]byte(gotIss), []byte(wantIss)) != 1 {
+		return fmt.Errorf("oidc issuer mismatch")
 	}
 	if !c.cfg.HasAllowlist() {
 		return nil
 	}
 
-	// 1. Subject or preferred_username allowlist
+	// 1. Exact case-sensitive subject allowlist (bound to verified issuer above).
 	for _, allowed := range c.cfg.AllowedSubjects {
 		a := strings.TrimSpace(allowed)
 		if a == "" {
 			continue
 		}
-		if strings.EqualFold(id.Subject, a) || (id.Username != "" && strings.EqualFold(id.Username, a)) {
+		if subtle.ConstantTimeCompare([]byte(id.Subject), []byte(a)) == 1 {
 			return nil
 		}
 	}
 
-	// 2. Email allowlist (reject unverified email if provider explicitly reported email_verified=false)
-	if id.Email != "" && (id.EmailVerified == nil || *id.EmailVerified) {
+	// 2. Email allowlist (requires explicit email_verified=true paired with the same email).
+	if id.Email != "" && id.EmailVerified != nil && *id.EmailVerified {
 		for _, allowed := range c.cfg.AllowedEmails {
 			if a := strings.TrimSpace(allowed); a != "" && strings.EqualFold(id.Email, a) {
 				return nil
@@ -319,14 +424,14 @@ func (c *OIDCClient) Authorize(id *OIDCIdentity) error {
 		}
 	}
 
-	// 3. Groups allowlist (e.g. authentik groups claim)
+	// 3. Groups allowlist (e.g. authentik groups claim) using exact match.
 	for _, allowed := range c.cfg.AllowedGroups {
 		a := strings.TrimSpace(allowed)
 		if a == "" {
 			continue
 		}
 		for _, g := range id.Groups {
-			if strings.EqualFold(strings.TrimSpace(g), a) {
+			if g == a {
 				return nil
 			}
 		}
@@ -365,8 +470,24 @@ func (c *OIDCClient) getDiscovery(ctx context.Context) (*oidcDiscoveryDoc, error
 	if doc.Issuer == "" || doc.AuthorizationEndpoint == "" || doc.TokenEndpoint == "" || doc.JWKSURI == "" {
 		return nil, fmt.Errorf("incomplete oidc discovery document")
 	}
-	if strings.TrimRight(doc.Issuer, "/") != strings.TrimRight(strings.TrimSpace(c.cfg.Issuer), "/") {
-		return nil, fmt.Errorf("oidc discovery issuer mismatch: got %q want %q", doc.Issuer, c.cfg.Issuer)
+	// Per OIDC Discovery 1.0 §4.3, the returned issuer MUST match the configured issuer string identically.
+	if subtle.ConstantTimeCompare([]byte(doc.Issuer), []byte(strings.TrimSpace(c.cfg.Issuer))) != 1 {
+		return nil, fmt.Errorf("oidc discovery issuer mismatch")
+	}
+	issuerHTTPS := strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.cfg.Issuer)), "https://")
+	if err := ValidateOIDCEndpointURL(doc.AuthorizationEndpoint, issuerHTTPS); err != nil {
+		return nil, fmt.Errorf("invalid authorization_endpoint: %w", err)
+	}
+	if err := ValidateOIDCEndpointURL(doc.TokenEndpoint, issuerHTTPS); err != nil {
+		return nil, fmt.Errorf("invalid token_endpoint: %w", err)
+	}
+	if err := ValidateOIDCEndpointURL(doc.JWKSURI, issuerHTTPS); err != nil {
+		return nil, fmt.Errorf("invalid jwks_uri: %w", err)
+	}
+	if strings.TrimSpace(doc.UserInfoEndpoint) != "" {
+		if err := ValidateOIDCEndpointURL(doc.UserInfoEndpoint, issuerHTTPS); err != nil {
+			return nil, fmt.Errorf("invalid userinfo_endpoint: %w", err)
+		}
 	}
 
 	c.mu.Lock()
@@ -512,50 +633,62 @@ func (c *OIDCClient) verifyIDToken(ctx context.Context, doc *oidcDiscoveryDoc, r
 		Issuer:  iss,
 		Subject: sub,
 	}
-	mergeOIDCClaims(id, rawClaims)
+	mergeOIDCClaims(id, rawClaims, true)
 	return id, nil
 }
 
-func (c *OIDCClient) enrichFromUserInfo(ctx context.Context, endpoint, accessToken string, id *OIDCIdentity) {
+func (c *OIDCClient) enrichFromUserInfo(ctx context.Context, endpoint, accessToken string, id *OIDCIdentity) error {
 	uCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(uCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return
+		return nil
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Accept", "application/json")
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return
+		return nil
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return
+		return nil
 	}
 	var claims map[string]any
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&claims); err != nil {
-		return
+		return nil
 	}
-	// Per OIDC Core §5.3.2, verify UserInfo sub matches ID Token sub before trusting claims.
-	if sub, _ := claims["sub"].(string); sub != "" && sub != id.Subject {
-		return
+	// Per OIDC Core §5.3.2, UserInfo MUST include a string "sub" that matches the ID Token "sub" exactly.
+	sub, ok := claims["sub"].(string)
+	if !ok || strings.TrimSpace(sub) == "" || subtle.ConstantTimeCompare([]byte(sub), []byte(id.Subject)) != 1 {
+		return fmt.Errorf("oidc userinfo sub missing or does not match id_token sub")
 	}
-	mergeOIDCClaims(id, claims)
+	mergeOIDCClaims(id, claims, false)
+	return nil
 }
 
-func mergeOIDCClaims(id *OIDCIdentity, claims map[string]any) {
-	if id.Email == "" {
-		if v, ok := claims["email"].(string); ok {
-			id.Email = strings.TrimSpace(v)
+func mergeOIDCClaims(id *OIDCIdentity, claims map[string]any, fromIDToken bool) {
+	// Keep email and email_verified strictly paired within the same single response.
+	// Never attach email_verified from UserInfo onto an email claim that came from ID Token (or vice versa).
+	emailVal, _ := claims["email"].(string)
+	emailVal = strings.TrimSpace(emailVal)
+	evVal, hasEV := claims["email_verified"].(bool)
+	if fromIDToken {
+		if emailVal != "" {
+			id.Email = emailVal
+			if hasEV {
+				b := evVal
+				id.EmailVerified = &b
+			}
 		}
-	}
-	if id.EmailVerified == nil {
-		if v, ok := claims["email_verified"].(bool); ok {
-			b := v
+	} else if emailVal != "" && id.Email == "" {
+		id.Email = emailVal
+		if hasEV {
+			b := evVal
 			id.EmailVerified = &b
 		}
 	}
+
 	if id.Username == "" {
 		if v, ok := claims["preferred_username"].(string); ok {
 			id.Username = strings.TrimSpace(v)
@@ -569,12 +702,11 @@ func mergeOIDCClaims(id *OIDCIdentity, claims map[string]any) {
 	if groups := extractStringSlice(claims["groups"]); len(groups) > 0 {
 		seen := make(map[string]struct{}, len(id.Groups))
 		for _, g := range id.Groups {
-			seen[strings.ToLower(g)] = struct{}{}
+			seen[g] = struct{}{}
 		}
 		for _, g := range groups {
-			k := strings.ToLower(g)
-			if _, ok := seen[k]; !ok {
-				seen[k] = struct{}{}
+			if _, ok := seen[g]; !ok {
+				seen[g] = struct{}{}
 				id.Groups = append(id.Groups, g)
 			}
 		}
@@ -586,16 +718,14 @@ func extractStringSlice(v any) []string {
 	case []any:
 		out := make([]string, 0, len(val))
 		for _, item := range val {
-			if s, ok := item.(string); ok {
-				if t := strings.TrimSpace(s); t != "" {
-					out = append(out, t)
-				}
+			if s, ok := item.(string); ok && s != "" {
+				out = append(out, s)
 			}
 		}
 		return out
 	case string:
-		if t := strings.TrimSpace(val); t != "" {
-			return []string{t}
+		if val != "" {
+			return []string{val}
 		}
 	}
 	return nil

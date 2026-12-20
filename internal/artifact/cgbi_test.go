@@ -36,9 +36,9 @@ func TestNormalizePNG_DecrushesAppleCgBI(t *testing.T) {
 
 	// Raw scanline (filter=0, BGRA premultiplied)
 	scanline := []byte{
-		0,             // filter None
+		0,                 // filter None
 		50, 100, 200, 255, // B, G, R, A -> (200, 100, 50, 255)
-		13, 25, 50, 128,   // B, G, R, A -> unpremultiplied (~100, ~50, ~26, 128)
+		13, 25, 50, 128, // B, G, R, A -> unpremultiplied (~100, ~50, ~26, 128)
 	}
 	var idatRaw bytes.Buffer
 	fw, _ := flate.NewWriter(&idatRaw, flate.DefaultCompression)
