@@ -104,6 +104,19 @@ Droplane uses standard OIDC Discovery (`<issuer>/.well-known/openid-configuratio
 - **Keycloak**: `DROPLANE_OIDC_ISSUER=https://keycloak.example.com/realms/<realm>`
 - **Pocket ID / Zitadel / Dex**: set `DROPLANE_OIDC_ISSUER` to the provider's base issuer URL and register `<DROPLANE_BASE_URL>/admin/auth/oidc/callback`.
 
-### 5. Network Connectivity Note (Hybrid VPS + Homelab authentik)
-During the OIDC callback, the **Droplane server itself** makes outbound HTTPS requests to `DROPLANE_OIDC_ISSUER` (`/.well-known/openid-configuration`, `token_endpoint`, `jwks_uri`, and `userinfo_endpoint`), while the **user's browser** is redirected to `authorization_endpoint`.
-- If authentik is hosted inside a private homelab (e.g. behind Tailscale) and Droplane runs on a VPS joined to the same Tailnet, ensure the VPS can resolve and reach the authentik issuer URL over HTTPS (and if authentik is private-only, access `/admin` from a device on the same Tailnet so the browser can also reach `authorization_endpoint`).
+### 5. Hybrid Dual-Mode: Private Homelab authentik + Public `/admin` Access (Recommended for Private IdPs)
+During an OIDC login, two separate network legs happen:
+1. **Browser leg**: the user's browser must reach `authorization_endpoint` (`https://auth.example.com/...`) to sign in.
+2. **Server-to-server leg**: the Droplane server calls `/.well-known/openid-configuration`, `token_endpoint`, `jwks_uri`, and `userinfo_endpoint` over HTTPS.
+
+If your `authentik` instance is intentionally **private-only** (LAN / Tailscale, with no public DNS record) while `drop.example.com/admin` is publicly accessible:
+- Keep `authentik` private — **do not** expose it to the public internet.
+- Ensure the Droplane host can reach `authentik` over Tailnet/VPN (e.g., Tailscale + `/etc/hosts` or Docker `extra_hosts`), with valid TLS (or `DROPLANE_OIDC_CA_FILE`).
+- Set `DROPLANE_OIDC_AUTO_REDIRECT=false` and `DROPLANE_ADMIN_ALLOW_TOKEN_LOGIN=false`.
+- Sign in once from your LAN/Tailnet via authentik SSO, open **`/admin/security`**, and create a **Standalone Admin Account + TOTP 2FA** (saving the 8 one-time recovery codes).
+
+Result:
+- **On LAN / Tailnet**: click **使用 authentik 单点登录** for 1-click SSO.
+- **On public 4G/5G (without VPN)**: sign in directly on `/admin` using your standalone username + strong password + 6-digit TOTP 2FA code, while your homelab IdP remains completely invisible to the public internet.
+
+For all hosting, reverse proxy (Caddy / Nginx / Tunnel), single-domain vs. wildcard, and auth deployment combinations, see [DEPLOYMENT.md](DEPLOYMENT.md).

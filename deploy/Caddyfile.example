@@ -1,14 +1,19 @@
-# Example Caddyfile for Droplane (primary acceptance host + wildcard Web preview domain)
+# Example Caddyfile for Droplane
+# Supports both:
+#   1. Single-domain mode (leave DROPLANE_PREVIEW_DOMAIN empty; omit the *.p.example.com block)
+#   2. Wildcard Web preview domain (*.p.example.com) for full origin isolation & root-path SPAs
+#
 # Replace drop.example.com and *.p.example.com with your own domain.
-# Wildcard TLS requires a DNS-01 ACME provider (e.g. cloudflare, tencentcloud, route53).
+# Wildcard TLS requires a DNS-01 ACME provider (e.g. cloudflare, tencentcloud, route53, alidns).
 
 drop.example.com {
     encode zstd gzip
 
-    # Optional defense-in-depth: restrict /admin to your VPN/Tailnet CIDR.
+    # Optional Mode A (Private /admin): restrict /admin to your VPN/Tailnet/LAN CIDR.
+    # Leave commented for Mode B/C/D (Public /admin protected by Standalone 2FA and/or OIDC SSO).
     # @admin_denied {
     #     path /admin /admin/*
-    #     not remote_ip 100.64.0.0/10
+    #     not remote_ip 100.64.0.0/10 192.168.0.0/16
     # }
     # respond @admin_denied 404
 
@@ -17,6 +22,8 @@ drop.example.com {
     }
 }
 
+# Optional: Wildcard Web Preview Domain (*.p.example.com)
+# Delete this block if you deploy in single-domain mode (DROPLANE_PREVIEW_DOMAIN="").
 *.p.example.com {
     # Configure DNS-01 provider for wildcard HTTPS certificates, e.g.:
     # tls {

@@ -1,0 +1,75 @@
+# Example Nginx reverse proxy config for Droplane
+# Supports both:
+#   1. Single-domain mode (leave DROPLANE_PREVIEW_DOMAIN empty; remove the second server block)
+#   2. Wildcard Web preview domain (*.p.example.com) for full origin isolation & root-path SPAs
+#
+# Replace drop.example.com, p.example.com, and TLS certificate paths with your own values.
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name drop.example.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name drop.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/drop.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/drop.example.com/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    # Match or exceed DROPLANE_MAX_UPLOAD_MB (default 512m)
+    client_max_body_size 512m;
+
+    # Optional defense-in-depth: restrict /admin to your VPN/Tailnet/LAN CIDR only.
+    # Leave commented if you expose /admin publicly with Standalone 2FA and/or OIDC SSO.
+    # location ^~ /admin {
+    #     allow 100.64.0.0/10;   # Tailscale CGNAT
+    #     allow 192.168.0.0/16;  # LAN
+    #     deny all;
+    #     proxy_pass http://127.0.0.1:8090;
+    #     include /etc/nginx/proxy_params;
+    # }
+
+    location / {
+        proxy_pass http://127.0.0.1:8090;
+        proxy_http_version 1.1;
+
+        # Stream large APK/IPA/TIPA uploads & downloads without buffering to disk
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+
+        proxy_set_header Host              $host;
+        # Overwrite X-Forwarded-For with $remote_addr so clients cannot spoof rate-limit IPs.
+        # (If behind Cloudflare, configure ngx_http_realip_module with CF-Connecting-IP first.)
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+
+# Optional: Wildcard Web Preview Domain (*.p.example.com)
+# Delete this block if you deploy in single-domain mode (DROPLANE_PREVIEW_DOMAIN="").
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name *.p.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/p.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/p.example.com/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    location / {
+        proxy_pass http://127.0.0.1:8090;
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}

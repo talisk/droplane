@@ -43,14 +43,29 @@ droplane init        # 生成私有配置 ~/.config/droplane/config.toml (0600)
 droplane doctor      # 自检本机 Xcode/codesign/altool 工具链与服务端连通性
 ```
 
-### 2. 启动服务端（单二进制或 Docker）
+### 2. 启动服务端（支持多种灵活部署方式）
+
+Droplane 不绑定单一运行形态、反代或身份提供方，可按需自由组合（完整部署矩阵见 [deploy/DEPLOYMENT.md](deploy/DEPLOYMENT.md)）：
+
+| 维度 | 支持的部署方式 | 模板与指南 |
+| --- | --- | --- |
+| **运行方式** | 单文件静态二进制 + `systemd`（~15–30 MiB 内存），或 Docker / Docker Compose | [deploy/droplane.service.example](deploy/droplane.service.example)、[Dockerfile](Dockerfile)、[docker-compose.yml](docker-compose.yml) |
+| **反向代理与 TLS** | Caddy（自动 HTTPS / DNS-01 通配证书）、Nginx、Cloudflare Tunnel / Tailscale Funnel / Traefik | [deploy/Caddyfile.example](deploy/Caddyfile.example)、[deploy/nginx.conf.example](deploy/nginx.conf.example) |
+| **域名形态** | 通配预览子域（`*.p.example.com`，同源隔离 + 根路径 SPA），或**单域名模式**（留空 `DROPLANE_PREVIEW_DOMAIN`，自动走 `/w/<token>/`） | [deploy/env.example](deploy/env.example) |
+| **`/admin` 鉴权模型** | ① 反代限制仅 VPN/Tailnet/内网访问；② 公网独立账号 + TOTP 2FA（零外部依赖）；③ 公网 OIDC 单点登录；④ **混合双通道**（内网私网 authentik SSO + 公网独立账号/2FA，无需暴露 IdP） | [deploy/oidc-authentik.md](deploy/oidc-authentik.md) |
+
 ```bash
+# 方式 A：单二进制直接运行
 DROPLANE_ADMIN_TOKEN="$(openssl rand -hex 24)" \
 DROPLANE_BASE_URL="https://drop.example.com" \
 DROPLANE_PREVIEW_DOMAIN="p.example.com" \
 droplane serve
+
+# 方式 B：Docker Compose（完整透传 Auth / OIDC / 存储配置）
+cp deploy/env.example .env
+# 编辑 .env 填入 DROPLANE_BASE_URL、DROPLANE_ADMIN_TOKEN 及可选 OIDC / 预览域
+docker compose up -d
 ```
-生产部署模板见 [deploy/droplane.service.example](deploy/droplane.service.example)、[deploy/Caddyfile.example](deploy/Caddyfile.example) 与 [docker-compose.yml](docker-compose.yml)。
 
 ### 3. 任意项目一键发布
 ```bash

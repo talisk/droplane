@@ -1,21 +1,76 @@
+# Droplane Docker Compose deployment template.
+# Copy deploy/env.example to .env, fill in DROPLANE_BASE_URL and DROPLANE_ADMIN_TOKEN,
+# then run: docker compose up -d
+#
+# Supports all deployment topologies:
+#   - Single-domain (leave DROPLANE_PREVIEW_DOMAIN empty -> /w/<token>/ previews)
+#   - Wildcard Web preview domain (set DROPLANE_PREVIEW_DOMAIN=p.example.com)
+#   - Standalone Account + TOTP 2FA (configure in /admin/security or via env vars)
+#   - Self-hosted OIDC SSO (authentik / Authelia / Keycloak / Pocket ID)
+#   - Hybrid Dual-Mode (Private LAN/Tailnet OIDC SSO + Public Standalone 2FA)
+
 services:
   droplane:
     build: .
     container_name: droplane
     restart: unless-stopped
     environment:
+      # Core network & storage
       DROPLANE_LISTEN: "0.0.0.0:8090"
       DROPLANE_BASE_URL: "${DROPLANE_BASE_URL:-https://drop.example.com}"
-      DROPLANE_PREVIEW_DOMAIN: "${DROPLANE_PREVIEW_DOMAIN:-p.example.com}"
+      DROPLANE_PREVIEW_DOMAIN: "${DROPLANE_PREVIEW_DOMAIN:-}"
+      DROPLANE_DATA_DIR: "/data"
+      # Default true when published on 127.0.0.1 behind a reverse proxy (Caddy/Nginx/Traefik/CF Tunnel).
+      # Set to false if exposing Droplane directly without a trusted proxy.
+      DROPLANE_TRUST_PROXY: "${DROPLANE_TRUST_PROXY:-true}"
+
+      # API / CLI tokens
       DROPLANE_ADMIN_TOKEN: "${DROPLANE_ADMIN_TOKEN:?set DROPLANE_ADMIN_TOKEN in .env}"
       DROPLANE_UPLOAD_TOKENS: "${DROPLANE_UPLOAD_TOKENS:-}"
+
+      # Standalone Admin Console Account & Session Policy (optional; can also be managed in /admin/security)
+      DROPLANE_ADMIN_USERNAME: "${DROPLANE_ADMIN_USERNAME:-}"
+      DROPLANE_ADMIN_PASSWORD: "${DROPLANE_ADMIN_PASSWORD:-}"
+      DROPLANE_ADMIN_PASSWORD_HASH: "${DROPLANE_ADMIN_PASSWORD_HASH:-}"
+      DROPLANE_ADMIN_ALLOW_TOKEN_LOGIN: "${DROPLANE_ADMIN_ALLOW_TOKEN_LOGIN:-}"
+      DROPLANE_ADMIN_SESSION_TTL: "${DROPLANE_ADMIN_SESSION_TTL:-7d}"
+
+      # Self-Hosted OIDC SSO (optional; e.g. authentik, Authelia, Keycloak, Pocket ID)
+      DROPLANE_OIDC_ISSUER: "${DROPLANE_OIDC_ISSUER:-}"
+      DROPLANE_OIDC_CLIENT_ID: "${DROPLANE_OIDC_CLIENT_ID:-}"
+      DROPLANE_OIDC_CLIENT_SECRET: "${DROPLANE_OIDC_CLIENT_SECRET:-}"
+      DROPLANE_OIDC_REDIRECT_URL: "${DROPLANE_OIDC_REDIRECT_URL:-}"
+      DROPLANE_OIDC_DISPLAY_NAME: "${DROPLANE_OIDC_DISPLAY_NAME:-}"
+      DROPLANE_OIDC_SCOPES: "${DROPLANE_OIDC_SCOPES:-}"
+      DROPLANE_OIDC_ALLOWED_GROUPS: "${DROPLANE_OIDC_ALLOWED_GROUPS:-}"
+      DROPLANE_OIDC_ALLOWED_EMAILS: "${DROPLANE_OIDC_ALLOWED_EMAILS:-}"
+      DROPLANE_OIDC_ALLOWED_SUBJECTS: "${DROPLANE_OIDC_ALLOWED_SUBJECTS:-}"
+      DROPLANE_OIDC_AUTO_REDIRECT: "${DROPLANE_OIDC_AUTO_REDIRECT:-false}"
+      DROPLANE_OIDC_CA_FILE: "${DROPLANE_OIDC_CA_FILE:-}"
+
+      # Lifecycle & storage quota
       DROPLANE_DEFAULT_TTL: "${DROPLANE_DEFAULT_TTL:-7d}"
+      DROPLANE_MAX_UPLOAD_MB: "${DROPLANE_MAX_UPLOAD_MB:-512}"
+      DROPLANE_MAX_WEB_MB: "${DROPLANE_MAX_WEB_MB:-256}"
+      DROPLANE_MAX_WEB_FILES: "${DROPLANE_MAX_WEB_FILES:-5000}"
       DROPLANE_MAX_STORAGE_GB: "${DROPLANE_MAX_STORAGE_GB:-15}"
       DROPLANE_MAX_RELEASES_PER_APP: "${DROPLANE_MAX_RELEASES_PER_APP:-20}"
+      DROPLANE_GC_INTERVAL: "${DROPLANE_GC_INTERVAL:-10m}"
+
+      # Notifications & optional server-side zsign
       DROPLANE_WEBHOOK_URL: "${DROPLANE_WEBHOOK_URL:-}"
       DROPLANE_BARK_URL: "${DROPLANE_BARK_URL:-}"
+      DROPLANE_ZSIGN_BIN: "${DROPLANE_ZSIGN_BIN:-}"
+      DROPLANE_ZSIGN_P12: "${DROPLANE_ZSIGN_P12:-}"
+      DROPLANE_ZSIGN_P12_PASSWORD: "${DROPLANE_ZSIGN_P12_PASSWORD:-}"
+      DROPLANE_ZSIGN_PROVISION: "${DROPLANE_ZSIGN_PROVISION:-}"
     volumes:
       - droplane_data:/data
+      # Optional: mount a private/homelab root CA PEM and set DROPLANE_OIDC_CA_FILE=/etc/droplane/ca.pem
+      # - ./ca.pem:/etc/droplane/ca.pem:ro
+    # Optional: resolve a private LAN/Tailnet IdP hostname from inside the container
+    # extra_hosts:
+    #   - "auth.example.com:100.64.0.10"
     ports:
       - "127.0.0.1:8090:8090"
 

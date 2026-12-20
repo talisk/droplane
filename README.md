@@ -34,7 +34,16 @@ Designed as a **single Go binary** with pure-Go SQLite, embedded Web UI, zero ex
 
 ## Quick Start
 
-### 1. Run the Server
+### 1. Run the Server (Flexible Deployment Options)
+
+Droplane supports multiple hosting runtimes, reverse proxies, DNS topologies, and `/admin` authentication models — see the full matrix in [deploy/DEPLOYMENT.md](deploy/DEPLOYMENT.md):
+
+| Dimension | Supported Options | Templates / Guides |
+| --- | --- | --- |
+| **Runtime** | Single static Go binary + `systemd` (~15–30 MiB RAM), or Docker / Docker Compose | [deploy/droplane.service.example](deploy/droplane.service.example), [Dockerfile](Dockerfile), [docker-compose.yml](docker-compose.yml) |
+| **Reverse Proxy & TLS** | Caddy (auto HTTPS / DNS-01), Nginx, Cloudflare Tunnel / Tailscale Funnel / Traefik | [deploy/Caddyfile.example](deploy/Caddyfile.example), [deploy/nginx.conf.example](deploy/nginx.conf.example) |
+| **Domain Topology** | Wildcard preview domain (`*.p.example.com`) for origin-isolated SPAs, **or** single-domain mode (`/w/<token>/`, leave `DROPLANE_PREVIEW_DOMAIN` empty) | [deploy/env.example](deploy/env.example) |
+| **`/admin` Auth** | 1) Private `/admin` behind VPN/Tailscale; 2) Public Standalone Account + TOTP 2FA; 3) Public OIDC SSO-only; 4) **Hybrid Dual-Mode** (Private LAN/Tailnet OIDC SSO + Public Standalone 2FA) | [deploy/oidc-authentik.md](deploy/oidc-authentik.md) |
 
 #### Option A: Single Binary / systemd
 ```bash
@@ -44,13 +53,11 @@ DROPLANE_BASE_URL="https://drop.example.com" \
 DROPLANE_PREVIEW_DOMAIN="p.example.com" \
 ./bin/droplane serve
 ```
-See [deploy/droplane.service.example](deploy/droplane.service.example) and [deploy/Caddyfile.example](deploy/Caddyfile.example) for hardened production deployment with Caddy.
 
 #### Option B: Docker Compose
 ```bash
-export DROPLANE_ADMIN_TOKEN="$(openssl rand -hex 24)"
-export DROPLANE_BASE_URL="https://drop.example.com"
-export DROPLANE_PREVIEW_DOMAIN="p.example.com"
+cp deploy/env.example .env
+# Edit .env (set DROPLANE_BASE_URL, DROPLANE_ADMIN_TOKEN, and optional preview domain / OIDC)
 docker compose up -d
 ```
 
