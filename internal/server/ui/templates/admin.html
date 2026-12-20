@@ -5,14 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow, noarchive">
   <title>Droplane Console</title>
-  <link rel="stylesheet" href="{{staticCSS}}">
+  {{template "head-assets"}}
 </head>
 <body>
   {{if not .Authenticated}}
   <div class="wrap-narrow">
     <div class="card">
-      <div class="brand-mark" style="margin-bottom: 6px;">
-        <span class="brand-glyph"></span>
+      <div class="brand-mark brand-mark-lg" style="margin-bottom: 8px;">
+        {{template "brand-logo"}}
         <span>Droplane</span>
         <span class="brand-sep">/</span>
         <span class="brand-env">Console</span>
@@ -22,12 +22,12 @@
       </p>
 
       {{if .Error}}
-        <div class="error-bar">{{.Error}}</div>
+        <div class="error-bar">{{template "ico-alert"}}<div class="banner-text">{{.Error}}</div></div>
       {{end}}
 
       {{if .OIDCEnabled}}
         <a href="/admin/auth/oidc/login" class="btn {{if not .HasLocalAccount}}btn-primary{{else}}btn-secondary{{end}}">
-          使用 {{.OIDCLabel}} 单点登录
+          {{template "ico-shield"}}<span>使用 {{.OIDCLabel}} 单点登录</span>
         </a>
         {{if or .HasLocalAccount .TokenLoginAllowed}}
           <div class="auth-divider">或使用本地凭据</div>
@@ -46,7 +46,7 @@
             <input id="login-pass" type="password" name="password" autocomplete="current-password" placeholder="输入管理员密码" required>
           </div>
           <button type="submit" class="btn btn-primary" style="margin-top: 4px;">
-            {{if .LocalTOTPEnabled}}下一步：两步验证{{else}}登录管理台{{end}}
+            {{template "ico-lock"}}<span>{{if .LocalTOTPEnabled}}下一步：两步验证{{else}}登录管理台{{end}}</span>
           </button>
         </form>
       {{end}}
@@ -54,42 +54,42 @@
       {{if .TokenLoginAllowed}}
         {{if or .HasLocalAccount .OIDCEnabled}}
           <details style="margin-top: 16px;">
-            <summary style="font-size: 12px; color: var(--muted);">使用管理员令牌登录（应急通道）</summary>
+            <summary style="font-size: 12px; color: var(--muted);"><span class="summary-label">{{template "ico-key"}}<span>使用管理员令牌登录（应急通道）</span></span>{{template "ico-chevron"}}</summary>
             <form method="post" action="/admin/login" class="actions" style="margin: 12px 0 0;">
               <input type="hidden" name="mode" value="token">
               <input type="password" name="token" placeholder="输入 DROPLANE_ADMIN_TOKEN" required style="width: 100%; padding: 8px 11px;">
-              <button type="submit" class="btn btn-secondary">使用令牌登录</button>
+              <button type="submit" class="btn btn-secondary">{{template "ico-key"}}<span>使用令牌登录</span></button>
             </form>
           </details>
         {{else}}
           <form method="post" action="/admin/login" class="actions" style="margin: 0;">
             <input type="hidden" name="mode" value="token">
             <input type="password" name="token" placeholder="输入 DROPLANE_ADMIN_TOKEN" required autofocus style="width: 100%; padding: 9px 12px;">
-            <button type="submit" class="btn btn-primary">登录管理台</button>
+            <button type="submit" class="btn btn-primary">{{template "ico-key"}}<span>登录管理台</span></button>
           </form>
           <p class="subtitle" style="margin-top: 12px;">登录后可在「安全与鉴权」中启用独立账号密码 + TOTP 2FA。</p>
         {{end}}
       {{end}}
     </div>
-    <div class="footer">Droplane · Private Administration</div>
+    <div class="footer">{{template "brand-plane-glyph"}}<span>Droplane · Private Administration</span></div>
   </div>
   {{else}}
   <div class="wrap-wide">
     <div class="brand-bar">
       <div style="display:flex; align-items:center; flex-wrap:wrap; gap:8px;">
-        <div class="brand-mark">
-          <span class="brand-glyph"></span>
+        <a class="brand-mark" href="/admin">
+          {{template "brand-logo"}}
           <span>Droplane</span>
           <span class="brand-sep">/</span>
           <span class="brand-env">Console</span>
-        </div>
+        </a>
         <nav class="nav-tabs" aria-label="控制台导航">
-          <a class="nav-tab is-active" href="/admin">部署总览</a>
-          <a class="nav-tab" href="/admin/security">安全与鉴权</a>
+          <a class="nav-tab is-active" href="/admin">{{template "ico-layers"}}<span>部署总览</span></a>
+          <a class="nav-tab" href="/admin/security">{{template "ico-shield"}}<span>安全与鉴权</span></a>
         </nav>
       </div>
       <div class="brand-meta">
-        <span class="badge">{{.Session.DisplayName}} · {{authMethodLabel .Session.AuthMethod}}</span>
+        <span class="badge">{{template "ico-user"}}{{.Session.DisplayName}} · {{authMethodLabel .Session.AuthMethod}}</span>
         <span class="mono">{{.Runtime.Version}}{{if and .Runtime.Commit (ne .Runtime.Commit .Runtime.Version)}} ({{shortSHA .Runtime.Commit}}){{end}}</span>
         <span>·</span>
         <span>已运行 {{.Runtime.Uptime}}</span>
@@ -99,18 +99,18 @@
           <input type="hidden" name="return_kind" value="{{.KindFilter}}">
           <input type="hidden" name="return_q" value="{{.QueryFilter}}">
           <input type="hidden" name="return_all" value="{{if .IncludeClosed}}1{{end}}">
-          <button type="submit" class="btn btn-secondary btn-sm">执行磁盘 GC</button>
+          <button type="submit" class="btn btn-secondary btn-sm">{{template "ico-refresh"}}<span>执行磁盘 GC</span></button>
         </form>
         <form method="post" action="/admin/logout" style="margin:0;">
           <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
-          <button type="submit" class="btn btn-ghost btn-sm">退出</button>
+          <button type="submit" class="btn btn-ghost btn-sm">{{template "ico-logout"}}<span>退出</span></button>
         </form>
       </div>
     </div>
 
     {{if .Notice}}
       <div class="notice-bar">
-        <span>{{.Notice}}</span>
+        <span class="notice-msg">{{template "ico-check"}}<span>{{.Notice}}</span></span>
         <a class="notice-close" href="/admin{{if .HasFilter}}?app={{.AppFilter}}&amp;kind={{.KindFilter}}&amp;q={{.QueryFilter}}{{if .IncludeClosed}}&amp;all=1{{end}}{{end}}">关闭提示</a>
       </div>
     {{end}}
@@ -118,17 +118,26 @@
     <!-- Key Metrics -->
     <div class="stats-grid">
       <div class="stat-card">
-        <div class="meta-label">有效发布</div>
+        <div class="stat-head">
+          <div class="meta-label">有效发布</div>
+          <span class="stat-ico">{{template "ico-layers"}}</span>
+        </div>
         <div class="stat-num">{{.Stats.ActiveReleases}} <span class="stat-unit">/ {{.Stats.TotalReleases}}</span></div>
         <div class="stat-sub">多端组 {{.Stats.ActiveGroups}} 生效</div>
       </div>
       <div class="stat-card">
-        <div class="meta-label">已部署项目</div>
+        <div class="stat-head">
+          <div class="meta-label">已部署项目</div>
+          <span class="stat-ico">{{template "ico-box"}}</span>
+        </div>
         <div class="stat-num">{{.Stats.ActiveApps}} <span class="stat-unit">/ {{.Stats.TotalApps}}</span></div>
         <div class="stat-sub">当前在线 / 历史项目</div>
       </div>
       <div class="stat-card">
-        <div class="meta-label">存储占用{{if gt .MaxStorageBytes 0}} / {{formatBytes .MaxStorageBytes}}{{end}}</div>
+        <div class="stat-head">
+          <div class="meta-label">存储占用{{if gt .MaxStorageBytes 0}} / {{formatBytes .MaxStorageBytes}}{{end}}</div>
+          <span class="stat-ico">{{template "ico-drive"}}</span>
+        </div>
         <div class="stat-num">{{formatBytes .UsedBytes}}</div>
         {{if gt .MaxStorageBytes 0}}
           <div class="progress"><span style="width: {{printf "%.1f" .UsagePct}}%;"></span></div>
@@ -136,12 +145,18 @@
         <div class="stat-sub">产物 {{.Storage.ArtifactDirCount}} 目录 · DB {{formatBytes .Storage.DBBytes}}</div>
       </div>
       <div class="stat-card">
-        <div class="meta-label">待回收 / 失效</div>
+        <div class="stat-head">
+          <div class="meta-label">待回收 / 失效</div>
+          <span class="stat-ico">{{template "ico-trash"}}</span>
+        </div>
         <div class="stat-num">{{formatBytes .Storage.ReclaimableBytes}}</div>
         <div class="stat-sub">孤儿/过期目录 {{.Storage.ReclaimableDirs}} · 失效记录 {{.Stats.ClosedReleases}}</div>
       </div>
       <div class="stat-card">
-        <div class="meta-label">累计下载 / 扫码</div>
+        <div class="stat-head">
+          <div class="meta-label">累计下载 / 扫码</div>
+          <span class="stat-ico">{{template "ico-activity"}}</span>
+        </div>
         <div class="stat-num">{{.Stats.TotalDownloads}}</div>
         <div class="stat-sub">单包上限 {{formatBytes .Runtime.MaxUploadBytes}}</div>
       </div>
@@ -150,12 +165,13 @@
     <!-- Collapsible Runtime Configuration -->
     <details class="runtime-panel">
       <summary>
-        <span>服务运行配置与策略</span>
+        <span class="summary-label">{{template "ico-sliders"}}<span>服务运行配置与策略</span></span>
         <span class="mono summary-meta">
           {{if .Runtime.PreviewDomain}}*.{{.Runtime.PreviewDomain}}{{else}}/w/&lt;token&gt;/{{end}}
           · TTL {{formatDuration .Runtime.DefaultTTL}}
           · 单应用上限 {{if gt .Runtime.MaxReleasesPerApp 0}}{{.Runtime.MaxReleasesPerApp}}{{else}}不限{{end}}
         </span>
+        {{template "ico-chevron"}}
       </summary>
       <div class="runtime-grid">
         <div class="meta-item">
@@ -196,7 +212,7 @@
     <!-- Artifact Maintenance & Cleanup -->
     <section class="panel">
       <div class="panel-head">
-        <h2 class="panel-title">旧产物清理与存储维护</h2>
+        <h2 class="panel-title">{{template "ico-drive"}}<span>旧产物清理与存储维护</span></h2>
         <span class="panel-sub">所有清理操作立即移除磁盘文件并释放配额</span>
       </div>
       <div class="maint-grid">
@@ -264,7 +280,7 @@
     {{if .Apps}}
     <section class="panel">
       <div class="panel-head">
-        <h2 class="panel-title">已部署应用概览 <span class="badge">{{len .Apps}}</span></h2>
+        <h2 class="panel-title">{{template "ico-box"}}<span>已部署应用概览</span> <span class="badge">{{len .Apps}}</span></h2>
         <span class="panel-sub">按应用聚合有效版本、平台分布与磁盘占用</span>
       </div>
       <div class="table-wrap">
@@ -294,7 +310,7 @@
               <td>
                 {{if .ActiveKinds}}
                   <div class="badges" style="margin:0;">
-                    {{range .ActiveKinds}}<span class="badge">{{kindLabel .}}</span>{{end}}
+                    {{range .ActiveKinds}}<span class="badge">{{template "ico-kind" .}}{{kindLabel .}}</span>{{end}}
                   </div>
                 {{else}}
                   <span class="muted" style="font-size:12px;">无生效产物</span>
@@ -336,7 +352,7 @@
     {{if .Groups}}
     <section class="panel">
       <div class="panel-head">
-        <h2 class="panel-title">多端分流发布组 <span class="badge">{{len .Groups}}</span></h2>
+        <h2 class="panel-title">{{template "ico-split"}}<span>多端分流发布组</span> <span class="badge">{{len .Groups}}</span></h2>
         <span class="panel-sub">扫码按终端系统自动分流推荐，支持仅撤销入口或连带删除全部子产物</span>
       </div>
       <div class="table-wrap">
@@ -366,7 +382,7 @@
               </td>
               <td>
                 <div class="badges" style="margin:0;">
-                  {{range .Releases}}<span class="badge">{{.Kind.Label}}</span>{{end}}
+                  {{range .Releases}}<span class="badge">{{template "ico-kind" (printf "%s" .Kind)}}{{.Kind.Label}}</span>{{end}}
                 </div>
               </td>
               <td class="col-num">{{.ActiveChildren}} / {{.TotalChildren}}</td>
@@ -410,13 +426,16 @@
     <!-- All Releases Inventory -->
     <section class="panel">
       <div class="panel-head">
-        <h2 class="panel-title">全部部署产物明细 <span class="badge">{{len .Releases}}</span></h2>
+        <h2 class="panel-title">{{template "ico-layers"}}<span>全部部署产物明细</span> <span class="badge">{{len .Releases}}</span></h2>
         <span class="panel-sub">按时间倒序展示，勾选后可批量撤销并删盘</span>
       </div>
 
       <div class="toolbar">
         <form method="get" action="/admin" class="toolbar-form">
-          <input type="search" name="q" value="{{.QueryFilter}}" placeholder="搜索项目 / 版本 / Token / Bundle ID / 备注" style="min-width: 260px;">
+          <div class="search-wrap">
+            {{template "ico-search"}}
+            <input type="search" name="q" value="{{.QueryFilter}}" placeholder="搜索项目 / 版本 / Token / Bundle ID / 备注" style="min-width: 310px; max-width: 100%;">
+          </div>
           <select name="app">
             <option value="">全部项目</option>
             {{if and .AppFilter (not .AppFilterInList)}}
@@ -475,7 +494,7 @@
           </thead>
           <tbody>
             {{if not .Releases}}
-              <tr><td colspan="9" class="empty-cell">暂无匹配的部署产物，可使用 <code>droplane publish</code> 推送新版本或调整筛选条件。</td></tr>
+              <tr><td colspan="9" class="empty-cell"><div class="empty-state">{{template "ico-box"}}<div>暂无匹配的部署产物，可使用 <code>droplane publish</code> 推送新版本或调整筛选条件。</div></div></td></tr>
             {{end}}
             {{range .Releases}}
             <tr>
@@ -502,7 +521,7 @@
                   </div>
                 {{end}}
               </td>
-              <td><span class="badge">{{.Kind.Label}}</span></td>
+              <td><span class="badge">{{template "ico-kind" (printf "%s" .Kind)}}{{.Kind.Label}}</span></td>
               <td class="mono num" style="white-space:nowrap;">
                 {{if .Version}}v{{.Version}}{{else}}-{{end}}{{if .BuildNumber}} ({{.BuildNumber}}){{end}}
               </td>
@@ -537,7 +556,7 @@
       </div>
     </section>
 
-    <div class="footer">Droplane Console · {{.Runtime.Version}}{{if and .Runtime.Commit (ne .Runtime.Commit .Runtime.Version)}} ({{shortSHA .Runtime.Commit}}){{end}}</div>
+    <div class="footer">{{template "brand-plane-glyph"}}<span>Droplane Console · {{.Runtime.Version}}{{if and .Runtime.Commit (ne .Runtime.Commit .Runtime.Version)}} ({{shortSHA .Runtime.Commit}}){{end}}</span></div>
   </div>
 
   <script>

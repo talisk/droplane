@@ -81,15 +81,25 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 
-	styleCSSURL := "/static/style.css"
-	if cssBytes, readErr := ui.FS.ReadFile("static/style.css"); readErr == nil && len(cssBytes) > 0 {
-		sum := sha256.Sum256(cssBytes)
-		styleCSSURL = "/static/style.css?v=" + hex.EncodeToString(sum[:4])
+	hashedStatic := func(rel string) string {
+		urlPath := "/" + rel
+		if b, readErr := ui.FS.ReadFile(rel); readErr == nil && len(b) > 0 {
+			sum := sha256.Sum256(b)
+			urlPath += "?v=" + hex.EncodeToString(sum[:4])
+		}
+		return urlPath
 	}
+	styleCSSURL := hashedStatic("static/style.css")
+	faviconSVGURL := hashedStatic("static/favicon.svg")
+	faviconPNGURL := hashedStatic("static/favicon-32.png")
+	appleIconURL := hashedStatic("static/apple-touch-icon.png")
 
 	funcMap := template.FuncMap{
-		"staticCSS":      func() string { return styleCSSURL },
-		"formatBytes":    formatBytes,
+		"staticCSS":        func() string { return styleCSSURL },
+		"staticFaviconSVG": func() string { return faviconSVGURL },
+		"staticFaviconPNG": func() string { return faviconPNGURL },
+		"staticAppleIcon":  func() string { return appleIconURL },
+		"formatBytes":      formatBytes,
 		"formatDuration": formatHumanDuration,
 		"kindLabel": func(k string) string {
 			return model.Kind(k).Label()
@@ -346,8 +356,19 @@ func (s *Server) RevokeGroupCascade(ctx context.Context, token string, revokeChi
 }
 
 func (s *Server) registerRoutes() {
-	// Static assets for embedded UI.
-	s.mux.Handle("GET /static/", http.FileServer(http.FS(ui.FS)))
+	// Static assets for embedded UI (with nosniff and safe caching).
+	staticFS := http.FileServer(http.FS(ui.FS))
+	s.mux.Handle("GET /static/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if r.URL.Query().Get("v") != "" {
+			w.Header().Set("Cache-Control", "public, max-age=604800")
+		} else {
+			w.Header().Set("Cache-Control", "public, max-age=3600")
+		}
+		staticFS.ServeHTTP(w, r)
+	}))
+	s.mux.HandleFunc("GET /favicon.ico", s.serveEmbeddedStatic("static/favicon.ico", "image/x-icon"))
+	s.mux.HandleFunc("GET /apple-touch-icon.png", s.serveEmbeddedStatic("static/apple-touch-icon.png", "image/png"))
 
 	// Minimal health check (no internal details).
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -410,6 +431,20 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	})
+}
+
+func (s *Server) serveEmbeddedStatic(relPath, contentType string) http.HandlerFunc {
+	data, err := ui.FS.ReadFile(relPath)
+	return func(w http.ResponseWriter, r *http.Request) {
+		if err != nil || len(data) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "public, max-age=604800")
+		_, _ = w.Write(data)
+	}
 }
 
 // ServeHTTP intercepts wildcard web preview hosts before delegating to main routes.

@@ -5,29 +5,30 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow, noarchive">
   <title>{{.Group.AppName}} · 多端安装引导 · Droplane</title>
-  <link rel="stylesheet" href="{{staticCSS}}">
+  {{template "head-assets"}}
 </head>
 <body>
   <div class="wrap">
     <div class="brand-bar">
       <span class="brand-mark">
-        <span class="brand-glyph"></span>
+        {{template "brand-logo"}}
         <span>Droplane</span>
       </span>
-      <span class="num">{{if .Group.ExpiresAt}}有效期至 {{formatTimePtr .Group.ExpiresAt}}{{else}}长期有效{{end}}</span>
+      <span class="brand-expiry num">{{template "ico-clock"}}<span>{{if .Group.ExpiresAt}}有效期至 {{formatTimePtr .Group.ExpiresAt}}{{else}}长期有效{{end}}</span></span>
     </div>
 
     <div id="inapp-banner" class="banner hidden">
-      检测到内置浏览器（微信 / 企微 / 钉钉 / QQ / 飞书）。请点击右上角 <strong>···</strong> 选择 <strong>在 Safari / 外部浏览器中打开</strong> 再安装。
+      {{template "ico-alert"}}
+      <div class="banner-text">检测到内置浏览器（微信 / 企微 / 钉钉 / QQ / 飞书）。请点击右上角 <strong>···</strong> 选择 <strong>在 Safari / 外部浏览器中打开</strong> 再安装。</div>
     </div>
 
     <div class="card">
       <div class="header">
         {{if .IconURL}}
           <img class="app-icon" src="{{.IconURL}}" alt="icon" onerror="this.style.display='none';this.nextElementSibling.classList.remove('hidden');">
-          <div class="app-icon-placeholder hidden">D</div>
+          <div class="app-icon-placeholder hidden">{{template "brand-plane-glyph"}}</div>
         {{else}}
-          <div class="app-icon-placeholder">D</div>
+          <div class="app-icon-placeholder">{{template "brand-plane-glyph"}}</div>
         {{end}}
         <div style="min-width:0; flex:1;">
           <h1 class="title">{{.Group.AppName}}</h1>
@@ -36,11 +37,11 @@
           </p>
           <div class="badges">
             {{range .Items}}
-              {{if .IsWeb}}<span class="badge">Web</span>{{end}}
-              {{if .IsAndroid}}<span class="badge">Android</span>{{end}}
-              {{if .IsAdHoc}}<span class="badge">iOS Ad-Hoc</span>{{end}}
-              {{if .IsTF}}<span class="badge">TestFlight</span>{{end}}
-              {{if .IsTroll}}<span class="badge">TrollStore</span>{{end}}
+              {{if .IsWeb}}<span class="badge">{{template "ico-web"}}Web</span>{{end}}
+              {{if .IsAndroid}}<span class="badge">{{template "ico-android"}}Android</span>{{end}}
+              {{if .IsAdHoc}}<span class="badge">{{template "ico-ios"}}iOS Ad-Hoc</span>{{end}}
+              {{if .IsTF}}<span class="badge">{{template "ico-ios"}}TestFlight</span>{{end}}
+              {{if .IsTroll}}<span class="badge">{{template "ico-ios"}}TrollStore</span>{{end}}
             {{end}}
           </div>
         </div>
@@ -51,7 +52,10 @@
         <span class="muted" id="os-advice">自动匹配最适合的安装方式</span>
       </div>
 
-      <div id="os-mismatch-banner" class="banner hidden"></div>
+      <div id="os-mismatch-banner" class="banner hidden">
+        {{template "ico-alert"}}
+        <div id="os-mismatch-text" class="banner-text"></div>
+      </div>
 
       {{if .Group.Notes}}
         <div class="notes">
@@ -69,11 +73,11 @@
         <div class="variant-card" data-kind="{{.Release.Kind}}" data-token="{{.Release.Token}}">
           <div class="variant-head">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-              {{if .IsWeb}}<span class="badge">Web Preview</span>{{end}}
-              {{if .IsAndroid}}<span class="badge">Android APK</span>{{end}}
-              {{if .IsAdHoc}}<span class="badge">iOS Ad-Hoc OTA</span>{{end}}
-              {{if .IsTF}}<span class="badge">iOS TestFlight</span>{{end}}
-              {{if .IsTroll}}<span class="badge">iOS TrollStore</span>{{end}}
+              {{if .IsWeb}}<span class="badge">{{template "ico-web"}}Web Preview</span>{{end}}
+              {{if .IsAndroid}}<span class="badge">{{template "ico-android"}}Android APK</span>{{end}}
+              {{if .IsAdHoc}}<span class="badge">{{template "ico-ios"}}iOS Ad-Hoc OTA</span>{{end}}
+              {{if .IsTF}}<span class="badge">{{template "ico-ios"}}iOS TestFlight</span>{{end}}
+              {{if .IsTroll}}<span class="badge">{{template "ico-ios"}}iOS TrollStore</span>{{end}}
               {{if .Release.Version}}
                 <span class="badge">v{{.Release.Version}}{{if .Release.BuildNumber}} ({{.Release.BuildNumber}}){{end}}</span>
               {{end}}
@@ -81,7 +85,7 @@
                 <span class="mono muted num">{{formatBytes .Release.FileSize}}</span>
               {{end}}
             </div>
-            <span class="badge badge-solid hidden" data-role="rec-badge">推荐本机</span>
+            <span class="badge badge-solid hidden" data-role="rec-badge">{{template "ico-check"}}推荐本机</span>
           </div>
 
           <div class="variant-hint" data-role="hint">
@@ -100,17 +104,17 @@
 
           <div class="variant-actions">
             {{if .IsWeb}}
-              <a class="btn btn-primary" data-role="primary-btn" href="{{.InstallHref}}" target="_blank" rel="noopener noreferrer">打开 Web 在线预览</a>
+              <a class="btn btn-primary" data-role="primary-btn" href="{{.InstallHref}}" target="_blank" rel="noopener noreferrer">{{template "ico-external"}}<span>打开 Web 在线预览</span></a>
             {{else if .IsAndroid}}
-              <a class="btn btn-primary" data-role="primary-btn" href="{{.InstallHref}}">下载并安装 Android APK</a>
+              <a class="btn btn-primary" data-role="primary-btn" href="{{.InstallHref}}">{{template "ico-download"}}<span>下载并安装 Android APK</span></a>
             {{else if .IsAdHoc}}
-              <a class="btn btn-primary" data-role="primary-btn" href="{{.InstallHref}}">一键安装到 iPhone (iTunes OTA)</a>
-              <a class="btn btn-secondary" href="{{.URLs.DownloadURL}}">下载原始 IPA</a>
+              <a class="btn btn-primary" data-role="primary-btn" href="{{.InstallHref}}">{{template "ico-install"}}<span>一键安装到 iPhone (iTunes OTA)</span></a>
+              <a class="btn btn-secondary" href="{{.URLs.DownloadURL}}">{{template "ico-download"}}<span>下载原始 IPA</span></a>
             {{else if .IsTF}}
-              <a class="btn btn-primary" data-role="primary-btn" href="{{.InstallHref}}" target="_blank" rel="noopener noreferrer">在 TestFlight 中打开安装</a>
+              <a class="btn btn-primary" data-role="primary-btn" href="{{.InstallHref}}" target="_blank" rel="noopener noreferrer">{{template "ico-external"}}<span>在 TestFlight 中打开安装</span></a>
             {{else if .IsTroll}}
-              <a class="btn btn-primary" data-role="primary-btn" href="{{.InstallHref}}">在 TrollStore 中一键安装</a>
-              <a class="btn btn-secondary" href="{{.URLs.DownloadURL}}">下载 .tipa（共享至 TrollStore 导入）</a>
+              <a class="btn btn-primary" data-role="primary-btn" href="{{.InstallHref}}">{{template "ico-install"}}<span>在 TrollStore 中一键安装</span></a>
+              <a class="btn btn-secondary" href="{{.URLs.DownloadURL}}">{{template "ico-download"}}<span>下载 .tipa（共享至 TrollStore 导入）</span></a>
             {{end}}
           </div>
 
@@ -151,7 +155,7 @@
       </div>
 
       <details>
-        <summary>各系统安装说明与排查</summary>
+        <summary><span class="summary-label">{{template "ico-info"}}<span>各系统安装说明与排查</span></span>{{template "ico-chevron"}}</summary>
         <ol>
           <li><strong>iPhone / iPad（iOS 17.1+ / 18+ / 26+ / 27+）</strong>：优先选 <strong>iOS Ad-Hoc OTA</strong> 或 <strong>TestFlight</strong>；不要点 TrollStore（高版本 iOS 不支持巨魔，点后会跳进系统「放大器」App）。</li>
           <li><strong>iOS Ad-Hoc 首次安装</strong>：需使用 Safari 打开，并在 <strong>设置 → 隐私与安全性 → 开发者模式</strong> 中开启一次开发者模式。</li>
@@ -161,7 +165,7 @@
       </details>
     </div>
 
-    <div class="footer">Droplane · 多端自动分流验收页</div>
+    <div class="footer">{{template "brand-plane-glyph"}}<span>Droplane · 多端自动分流验收页</span></div>
   </div>
 
   <script>
@@ -213,6 +217,7 @@
       var osEl = document.getElementById("os-detected");
       var adviceEl = document.getElementById("os-advice");
       var warnEl = document.getElementById("os-mismatch-banner");
+      var warnTextEl = document.getElementById("os-mismatch-text");
 
       var priority = [];
       if (isIOS) {
@@ -301,10 +306,10 @@
         recLabel.classList.add("hidden");
         recSlot.classList.add("hidden");
         if (isIOS && !trollEligible) {
-          warnEl.innerHTML = "当前发布组暂未包含适用于 <strong>" + iosDisplay + "</strong> 的 Ad-Hoc OTA 或 TestFlight 版本（TrollStore 仅支持 iOS 14.0–17.0）。请联系开发者补充 <code>--mode adhoc</code> 或 <code>--mode testflight</code> 发布。";
+          if (warnTextEl) warnTextEl.innerHTML = "当前发布组暂未包含适用于 <strong>" + iosDisplay + "</strong> 的 Ad-Hoc OTA 或 TestFlight 版本（TrollStore 仅支持 iOS 14.0–17.0）。请联系开发者补充 <code>--mode adhoc</code> 或 <code>--mode testflight</code> 发布。";
           warnEl.classList.remove("hidden");
         } else if (isAndroid) {
-          warnEl.innerHTML = "当前发布组暂未包含 Android APK 或 Web 预览版本。";
+          if (warnTextEl) warnTextEl.innerHTML = "当前发布组暂未包含 Android APK 或 Web 预览版本。";
           warnEl.classList.remove("hidden");
         }
       }

@@ -5,31 +5,35 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow, noarchive">
   <title>{{.Release.AppName}} · Droplane</title>
-  <link rel="stylesheet" href="{{staticCSS}}">
+  {{template "head-assets"}}
 </head>
 <body>
   <div class="wrap">
     <div class="brand-bar">
       <span class="brand-mark">
-        <span class="brand-glyph"></span>
+        {{template "brand-logo"}}
         <span>Droplane</span>
       </span>
-      <span class="num">{{if .Release.ExpiresAt}}有效期至 {{formatTimePtr .Release.ExpiresAt}}{{else}}长期有效{{end}}</span>
+      <span class="brand-expiry num">{{template "ico-clock"}}<span>{{if .Release.ExpiresAt}}有效期至 {{formatTimePtr .Release.ExpiresAt}}{{else}}长期有效{{end}}</span></span>
     </div>
 
     <div id="inapp-banner" class="banner hidden">
-      检测到内置浏览器（微信 / 企微 / 钉钉 / QQ / 飞书）。请点击右上角 <strong>···</strong> 选择 <strong>在 Safari / 外部浏览器中打开</strong> 再安装。
+      {{template "ico-alert"}}
+      <div class="banner-text">检测到内置浏览器（微信 / 企微 / 钉钉 / QQ / 飞书）。请点击右上角 <strong>···</strong> 选择 <strong>在 Safari / 外部浏览器中打开</strong> 再安装。</div>
     </div>
 
-    <div id="os-warn-banner" class="banner hidden"></div>
+    <div id="os-warn-banner" class="banner hidden">
+      {{template "ico-alert"}}
+      <div id="os-warn-text" class="banner-text"></div>
+    </div>
 
     <div class="card">
       <div class="header">
         {{if .URLs.IconURL}}
           <img class="app-icon" src="{{.URLs.IconURL}}" alt="icon" onerror="this.style.display='none';this.nextElementSibling.classList.remove('hidden');">
-          <div class="app-icon-placeholder hidden">{{if .IsWeb}}W{{else if .IsAndroid}}A{{else}}i{{end}}</div>
+          <div class="app-icon-placeholder hidden">{{if .IsWeb}}{{template "ico-web"}}{{else if .IsAndroid}}{{template "ico-android"}}{{else}}{{template "ico-ios"}}{{end}}</div>
         {{else}}
-          <div class="app-icon-placeholder">{{if .IsWeb}}W{{else if .IsAndroid}}A{{else}}i{{end}}</div>
+          <div class="app-icon-placeholder">{{if .IsWeb}}{{template "ico-web"}}{{else if .IsAndroid}}{{template "ico-android"}}{{else}}{{template "ico-ios"}}{{end}}</div>
         {{end}}
         <div style="min-width:0; flex:1;">
           <h1 class="title">{{.Release.AppName}}</h1>
@@ -39,11 +43,11 @@
             <p class="subtitle mono">{{.Release.AppSlug}}</p>
           {{end}}
           <div class="badges">
-            {{if .IsWeb}}<span class="badge">Web Preview</span>{{end}}
-            {{if .IsAndroid}}<span class="badge">Android APK</span>{{end}}
-            {{if .IsAdHoc}}<span class="badge">iOS Ad-Hoc OTA</span>{{end}}
-            {{if .IsTroll}}<span class="badge">iOS TrollStore</span>{{end}}
-            {{if .IsTF}}<span class="badge">iOS TestFlight</span>{{end}}
+            {{if .IsWeb}}<span class="badge">{{template "ico-web"}}Web Preview</span>{{end}}
+            {{if .IsAndroid}}<span class="badge">{{template "ico-android"}}Android APK</span>{{end}}
+            {{if .IsAdHoc}}<span class="badge">{{template "ico-ios"}}iOS Ad-Hoc OTA</span>{{end}}
+            {{if .IsTroll}}<span class="badge">{{template "ico-ios"}}iOS TrollStore</span>{{end}}
+            {{if .IsTF}}<span class="badge">{{template "ico-ios"}}iOS TestFlight</span>{{end}}
             {{if .Release.Version}}
               <span class="badge">v{{.Release.Version}}{{if .Release.BuildNumber}} ({{.Release.BuildNumber}}){{end}}</span>
             {{else if .Release.BuildNumber}}
@@ -65,25 +69,25 @@
 
       <div class="actions">
         {{if .IsWeb}}
-          <a class="btn btn-primary" href="{{.InstallHref}}" target="_blank" rel="noopener noreferrer">打开 Web 在线预览</a>
-          <button class="btn btn-secondary" type="button" onclick="copyText('{{.URLs.WebPreviewURL}}', this)">复制预览链接</button>
+          <a class="btn btn-primary" href="{{.InstallHref}}" target="_blank" rel="noopener noreferrer">{{template "ico-external"}}<span>打开 Web 在线预览</span></a>
+          <button class="btn btn-secondary" type="button" onclick="copyText('{{.URLs.WebPreviewURL}}', this, '已复制链接')">{{template "ico-copy"}}<span data-copy-label>复制预览链接</span></button>
         {{else if .IsAndroid}}
-          <a class="btn btn-primary" href="{{.InstallHref}}">下载并安装 APK ({{formatBytes .Release.FileSize}})</a>
+          <a class="btn btn-primary" href="{{.InstallHref}}">{{template "ico-download"}}<span>下载并安装 APK ({{formatBytes .Release.FileSize}})</span></a>
         {{else if .IsAdHoc}}
-          <a class="btn btn-primary" href="{{.InstallHref}}">一键安装到 iPhone (OTA)</a>
-          <a class="btn btn-secondary" href="{{.URLs.DownloadURL}}">下载原始 IPA ({{formatBytes .Release.FileSize}})</a>
+          <a class="btn btn-primary" href="{{.InstallHref}}">{{template "ico-install"}}<span>一键安装到 iPhone (OTA)</span></a>
+          <a class="btn btn-secondary" href="{{.URLs.DownloadURL}}">{{template "ico-download"}}<span>下载原始 IPA ({{formatBytes .Release.FileSize}})</span></a>
         {{else if .IsTroll}}
-          <a class="btn btn-primary" href="{{.InstallHref}}">在 TrollStore 中一键安装</a>
-          <a class="btn btn-secondary" href="{{.URLs.DownloadURL}}">直接下载安装包（分享至 TrollStore 导入）</a>
+          <a class="btn btn-primary" href="{{.InstallHref}}">{{template "ico-install"}}<span>在 TrollStore 中一键安装</span></a>
+          <a class="btn btn-secondary" href="{{.URLs.DownloadURL}}">{{template "ico-download"}}<span>直接下载安装包（分享至 TrollStore 导入）</span></a>
         {{else if .IsTF}}
-          <a class="btn btn-primary" href="{{.InstallHref}}" target="_blank" rel="noopener noreferrer">在 TestFlight 中打开安装</a>
-          <a class="btn btn-secondary" href="https://apps.apple.com/app/testflight/id899247664" target="_blank" rel="noopener noreferrer">尚未安装 TestFlight？前往 App Store 获取</a>
+          <a class="btn btn-primary" href="{{.InstallHref}}" target="_blank" rel="noopener noreferrer">{{template "ico-external"}}<span>在 TestFlight 中打开安装</span></a>
+          <a class="btn btn-secondary" href="https://apps.apple.com/app/testflight/id899247664" target="_blank" rel="noopener noreferrer">{{template "ico-download"}}<span>尚未安装 TestFlight？前往 App Store 获取</span></a>
         {{end}}
       </div>
 
       {{if .IsAdHoc}}
         <details>
-          <summary>iOS Ad-Hoc 安装须知（首次安装必读）</summary>
+          <summary><span class="summary-label">{{template "ico-info"}}<span>iOS Ad-Hoc 安装须知（首次安装必读）</span></span>{{template "ico-chevron"}}</summary>
           <ol>
             <li>请使用 iPhone 自带 <strong>Safari</strong> 浏览器打开本页并点击「一键安装」，点击后回到桌面查看安装进度。</li>
             <li>iOS 16+ 设备需开启 <strong>设置 → 隐私与安全性 → 开发者模式</strong>（每台手机开启一次即可）。</li>
@@ -99,7 +103,7 @@
 
       {{if .IsTroll}}
         <details>
-          <summary>TrollStore 安装说明（如误跳系统「放大器」必读）</summary>
+          <summary><span class="summary-label">{{template "ico-info"}}<span>TrollStore 安装说明（如误跳系统「放大器」必读）</span></span>{{template "ico-chevron"}}</summary>
           <ol>
             <li>仅适用于已安装 <strong>TrollStore</strong> 的设备（iOS 14.0–17.0）；未安装 TrollStore 的 iPhone 点击 <code>apple-magnifier://</code> 会直接打开系统自带的「放大器」App，普通 iPhone 请改用 <strong>iOS Ad-Hoc OTA</strong> 或 <strong>TestFlight</strong> 模式发布。</li>
             <li>已在巨魔设备上时，打开 <strong>TrollStore → Settings</strong> 开启 <strong>URL Scheme Enabled</strong>；若开启后仍跳系统放大器，请在 TrollStore / Persistence Helper 中执行一次 <strong>Rebuild Icon Cache</strong>。</li>
@@ -148,7 +152,7 @@
         {{if .Siblings}}
         <div class="sibling-chips">
           {{range .Siblings}}
-            <a class="sibling-chip" href="{{.URLs.LandingURL}}" data-sib-kind="{{.Release.Kind}}">{{.Release.Kind.Label}}</a>
+            <a class="sibling-chip" href="{{.URLs.LandingURL}}" data-sib-kind="{{.Release.Kind}}">{{template "ico-kind" (printf "%s" .Release.Kind)}}<span>{{.Release.Kind.Label}}</span></a>
           {{end}}
         </div>
         {{end}}
@@ -204,14 +208,17 @@
         {{end}}
         {{if .Release.SHA256}}
         <div class="meta-item" style="grid-column: 1 / -1;">
-          <div class="meta-label">SHA-256</div>
+          <div class="meta-label-row">
+            <div class="meta-label">SHA-256</div>
+            <button type="button" class="copy-inline" onclick="copyText('{{.Release.SHA256}}', this, '已复制')">{{template "ico-copy"}}<span data-copy-label>复制校验和</span></button>
+          </div>
           <div class="meta-val mono">{{.Release.SHA256}}</div>
         </div>
         {{end}}
       </div>
     </div>
 
-    <div class="footer">Droplane · 仅限持链接验收</div>
+    <div class="footer">{{template "brand-plane-glyph"}}<span>Droplane · 仅限持链接验收</span></div>
   </div>
 
   <script>
@@ -259,26 +266,28 @@
       var trollEligible = isIOS && !iosVer.frozen && iosVer.major >= 14 &&
         (iosVer.major < 17 || (iosVer.major === 17 && iosVer.minor === 0 && iosVer.patch === 0));
       var warn = document.getElementById("os-warn-banner");
-      if (warn) {
+      var warnText = document.getElementById("os-warn-text");
+      if (warn && warnText) {
         var suffix = groupUrl ? ' <a href="' + groupUrl + '" style="color:inherit;font-weight:600;text-decoration:underline;">点此切换到适配本机的版本 →</a>' : "";
         if (kind === "ios-trollstore" && isIOS && !trollEligible) {
-          warn.innerHTML = "检测到当前设备为 <strong>" + iosDisplay + "</strong>，不支持 TrollStore（点击上方按钮会误跳系统「放大器」App）；请改用 <strong>iOS Ad-Hoc OTA</strong> 或 <strong>TestFlight</strong> 安装。" + suffix;
+          warnText.innerHTML = "检测到当前设备为 <strong>" + iosDisplay + "</strong>，不支持 TrollStore（点击上方按钮会误跳系统「放大器」App）；请改用 <strong>iOS Ad-Hoc OTA</strong> 或 <strong>TestFlight</strong> 安装。" + suffix;
           warn.classList.remove("hidden");
         } else if (kind === "android" && isIOS) {
-          warn.innerHTML = "检测到当前为 <strong>" + iosFamily + " 设备</strong>，Android APK 无法在此设备安装。" + suffix;
+          warnText.innerHTML = "检测到当前为 <strong>" + iosFamily + " 设备</strong>，Android APK 无法在此设备安装。" + suffix;
           warn.classList.remove("hidden");
         } else if (kind.indexOf("ios-") === 0 && isAndroid) {
-          warn.innerHTML = "检测到当前为 <strong>Android 设备</strong>，当前链接为 iOS 安装包。" + suffix;
+          warnText.innerHTML = "检测到当前为 <strong>Android 设备</strong>，当前链接为 iOS 安装包。" + suffix;
           warn.classList.remove("hidden");
         }
       }
     })();
-    function copyText(text, btn) {
+    function copyText(text, btn, doneText) {
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(text).then(function() {
-          var orig = btn.textContent;
-          btn.textContent = "已复制链接";
-          setTimeout(function() { btn.textContent = orig; }, 1600);
+          var target = btn.querySelector("[data-copy-label]") || btn;
+          var orig = target.textContent;
+          target.textContent = doneText || "已复制";
+          setTimeout(function() { target.textContent = orig; }, 1600);
         });
       }
     }

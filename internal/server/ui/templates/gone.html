@@ -5,16 +5,24 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow, noarchive">
   <title>链接已失效 · Droplane</title>
-  <link rel="stylesheet" href="{{staticCSS}}">
+  {{template "head-assets"}}
 </head>
 <body>
   <div class="wrap-narrow">
+    <div class="brand-bar" style="margin-bottom: 16px;">
+      <span class="brand-mark">
+        {{template "brand-logo"}}
+        <span>Droplane</span>
+      </span>
+      <span class="mono muted">HTTP 410</span>
+    </div>
     <div class="card">
-      <div class="mono muted" style="letter-spacing:0.06em; text-transform:uppercase; margin-bottom:10px;">HTTP 410 · GONE</div>
+      <div class="state-emblem">{{template "ico-link-off"}}</div>
+      <div class="mono muted" style="letter-spacing:0.06em; text-transform:uppercase; margin-bottom:8px;">HTTP 410 · GONE</div>
       <h1 class="title">{{if .Revoked}}该验收版本已被撤销{{else}}该验收链接已过期{{end}}</h1>
       <p class="subtitle" style="margin-top:10px; line-height:1.6;">对应产物已按生命周期策略下线并从服务器清理，请联系开发者获取最新验收链接或二维码。</p>
     </div>
-    <div class="footer">Droplane</div>
+    <div class="footer">{{template "brand-plane-glyph"}}<span>Droplane</span></div>
   </div>
 </body>
 </html>

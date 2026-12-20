@@ -5,49 +5,49 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow, noarchive">
   <title>安全与鉴权 · Droplane Console</title>
-  <link rel="stylesheet" href="{{staticCSS}}">
+  {{template "head-assets"}}
 </head>
 <body>
   <div class="wrap-wide">
     <div class="brand-bar">
       <div style="display:flex; align-items:center; flex-wrap:wrap; gap:8px;">
-        <div class="brand-mark">
-          <span class="brand-glyph"></span>
+        <a class="brand-mark" href="/admin">
+          {{template "brand-logo"}}
           <span>Droplane</span>
           <span class="brand-sep">/</span>
           <span class="brand-env">Console</span>
-        </div>
+        </a>
         <nav class="nav-tabs" aria-label="控制台导航">
-          <a class="nav-tab" href="/admin">部署总览</a>
-          <a class="nav-tab is-active" href="/admin/security">安全与鉴权</a>
+          <a class="nav-tab" href="/admin">{{template "ico-layers"}}<span>部署总览</span></a>
+          <a class="nav-tab is-active" href="/admin/security">{{template "ico-shield"}}<span>安全与鉴权</span></a>
         </nav>
       </div>
       <div class="brand-meta">
-        <span class="badge">{{.Session.DisplayName}} · {{authMethodLabel .Session.AuthMethod}}</span>
+        <span class="badge">{{template "ico-user"}}{{.Session.DisplayName}} · {{authMethodLabel .Session.AuthMethod}}</span>
         <span class="mono">{{.Runtime.Version}}{{if and .Runtime.Commit (ne .Runtime.Commit .Runtime.Version)}} ({{shortSHA .Runtime.Commit}}){{end}}</span>
         <form method="post" action="/admin/logout" style="margin:0;">
           <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
-          <button type="submit" class="btn btn-ghost btn-sm">退出</button>
+          <button type="submit" class="btn btn-ghost btn-sm">{{template "ico-logout"}}<span>退出</span></button>
         </form>
       </div>
     </div>
 
     {{if .Notice}}
       <div class="notice-bar">
-        <span>{{.Notice}}</span>
+        <span class="notice-msg">{{template "ico-check"}}<span>{{.Notice}}</span></span>
         <a class="notice-close" href="/admin/security">关闭提示</a>
       </div>
     {{end}}
     {{if .Error}}
-      <div class="error-bar">{{.Error}}</div>
+      <div class="error-bar">{{template "ico-alert"}}<div class="banner-text">{{.Error}}</div></div>
     {{end}}
 
     <!-- One-time Recovery Codes Flash -->
     {{if .NewRecoveryCodes}}
     <section class="panel" style="border-color: var(--text);">
       <div class="panel-head">
-        <h2 class="panel-title">一次性备用恢复码（仅展示本次）</h2>
-        <button type="button" class="btn btn-secondary btn-xs" onclick="copyRecoveryCodes(this)">复制全部恢复码</button>
+        <h2 class="panel-title">{{template "ico-key"}}<span>一次性备用恢复码（仅展示本次）</span></h2>
+        <button type="button" class="btn btn-secondary btn-xs" onclick="copyRecoveryCodes(this)">{{template "ico-copy"}}<span data-copy-label>复制全部恢复码</span></button>
       </div>
       <div class="panel-body">
         <p class="subtitle" style="margin: 0 0 10px;">
@@ -65,7 +65,10 @@
     <!-- Auth Status Strip -->
     <div class="stats-grid" style="grid-template-columns: repeat(4, minmax(0, 1fr));">
       <div class="stat-card">
-        <div class="meta-label">独立管理员账号</div>
+        <div class="stat-head">
+          <div class="meta-label">独立管理员账号</div>
+          <span class="stat-ico">{{template "ico-user"}}</span>
+        </div>
         <div class="stat-num" style="font-size: 18px;">
           <span class="status-pill">
             <span class="status-dot {{if .HasLocalAccount}}is-active{{else}}is-expired{{end}}"></span>
@@ -75,7 +78,10 @@
         <div class="stat-sub">PBKDF2-HMAC-SHA256 (600k)</div>
       </div>
       <div class="stat-card">
-        <div class="meta-label">TOTP 两步验证 (2FA)</div>
+        <div class="stat-head">
+          <div class="meta-label">TOTP 两步验证 (2FA)</div>
+          <span class="stat-ico">{{template "ico-shield-check"}}</span>
+        </div>
         <div class="stat-num" style="font-size: 18px;">
           <span class="status-pill">
             <span class="status-dot {{if and .HasLocalAccount .Account.TOTPEnabled}}is-active{{else}}is-expired{{end}}"></span>
@@ -85,7 +91,10 @@
         <div class="stat-sub">{{if and .HasLocalAccount .Account.TOTPEnabled}}剩余 {{.RecoveryCount}} 个一次性恢复码{{else}}兼容 Apple 密码 / 1Password / OTP{{end}}</div>
       </div>
       <div class="stat-card">
-        <div class="meta-label">OIDC 单点登录</div>
+        <div class="stat-head">
+          <div class="meta-label">OIDC 单点登录</div>
+          <span class="stat-ico">{{template "ico-lock"}}</span>
+        </div>
         <div class="stat-num" style="font-size: 18px;">
           <span class="status-pill">
             <span class="status-dot {{if .OIDCEnabled}}is-active{{else}}is-expired{{end}}"></span>
@@ -95,7 +104,10 @@
         <div class="stat-sub">{{if .OIDCEnabled}}PKCE S256 · JWKS 验签{{else}}支持 authentik / Authelia / Keycloak{{end}}</div>
       </div>
       <div class="stat-card">
-        <div class="meta-label">管理员令牌网页登录</div>
+        <div class="stat-head">
+          <div class="meta-label">管理员令牌网页登录</div>
+          <span class="stat-ico">{{template "ico-key"}}</span>
+        </div>
         <div class="stat-num" style="font-size: 18px;">
           <span class="status-pill">
             <span class="status-dot {{if .TokenLoginAllowed}}is-active{{else}}is-revoked{{end}}"></span>
@@ -110,7 +122,7 @@
     <div class="security-grid">
       <section class="panel">
         <div class="panel-head">
-          <h2 class="panel-title">独立管理员账号</h2>
+          <h2 class="panel-title">{{template "ico-user"}}<span>独立管理员账号</span></h2>
           <span class="panel-sub">{{if .HasLocalAccount}}更新用户名或轮换密码{{else}}创建与 API Token 隔离的独立网页账号{{end}}</span>
         </div>
         <div class="panel-body">
@@ -143,7 +155,7 @@
 
       <section class="panel">
         <div class="panel-head">
-          <h2 class="panel-title">TOTP 两步验证（2FA）</h2>
+          <h2 class="panel-title">{{template "ico-shield-check"}}<span>TOTP 两步验证（2FA）</span></h2>
           <span class="panel-sub">RFC 6238 · 30s 动态码 + 8 个一次性恢复码</span>
         </div>
         <div class="panel-body">
@@ -211,7 +223,7 @@
     <!-- Login Policy & OIDC Integration -->
     <section class="panel">
       <div class="panel-head">
-        <h2 class="panel-title">登录策略与 OIDC 单点登录（authentik 等）</h2>
+        <h2 class="panel-title">{{template "ico-lock"}}<span>登录策略与 OIDC 单点登录（authentik 等）</span></h2>
         <span class="panel-sub">服务端校验 PKCE S256 + JWKS 签名，支持 groups / email / subject 白名单</span>
       </div>
       <div class="panel-body">
@@ -291,7 +303,7 @@
     <!-- Active Sessions -->
     <section class="panel">
       <div class="panel-head">
-        <h2 class="panel-title">活跃管理会话 <span class="badge">{{len .Sessions}}</span></h2>
+        <h2 class="panel-title">{{template "ico-monitor"}}<span>活跃管理会话</span> <span class="badge">{{len .Sessions}}</span></h2>
         <form method="post" action="/admin/security/sessions/revoke-others" style="margin:0;" onsubmit="return confirm('确认强制下线除当前浏览器外的全部管理会话？');">
           <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
           <button type="submit" class="btn btn-danger btn-xs">下线其他全部设备</button>
@@ -340,7 +352,7 @@
       </div>
     </section>
 
-    <div class="footer">Droplane Console · {{.Runtime.Version}}{{if and .Runtime.Commit (ne .Runtime.Commit .Runtime.Version)}} ({{shortSHA .Runtime.Commit}}){{end}}</div>
+    <div class="footer">{{template "brand-plane-glyph"}}<span>Droplane Console · {{.Runtime.Version}}{{if and .Runtime.Commit (ne .Runtime.Commit .Runtime.Version)}} ({{shortSHA .Runtime.Commit}}){{end}}</span></div>
   </div>
 
   <script>
@@ -349,9 +361,10 @@
       var text = items.map(function(el) { return el.textContent.trim(); }).join("\n");
       if (navigator.clipboard && navigator.clipboard.writeText && text) {
         navigator.clipboard.writeText(text).then(function() {
-          var orig = btn.textContent;
-          btn.textContent = "已复制全部恢复码";
-          setTimeout(function() { btn.textContent = orig; }, 1800);
+          var target = btn.querySelector("[data-copy-label]") || btn;
+          var orig = target.textContent;
+          target.textContent = "已复制全部恢复码";
+          setTimeout(function() { target.textContent = orig; }, 1800);
         });
       }
     }

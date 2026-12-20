@@ -1219,5 +1219,57 @@ func TestAdminSameOriginAndReferrerPolicy(t *testing.T) {
 	}
 }
 
+func TestFaviconsAndBrandAssets(t *testing.T) {
+	srv, _ := newTestServer(t, nil)
+
+	// Root still returns 404 (zero public enumeration).
+	rootRec := httptest.NewRecorder()
+	srv.ServeHTTP(rootRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rootRec.Code != http.StatusNotFound {
+		t.Fatalf("expected GET / = 404, got %d", rootRec.Code)
+	}
+
+	// Embedded favicon endpoints serve valid assets with nosniff.
+	cases := []struct {
+		path   string
+		ctPart string
+		prefix []byte
+	}{
+		{"/favicon.ico", "image/x-icon", []byte{0x00, 0x00, 0x01, 0x00}},
+		{"/apple-touch-icon.png", "image/png", []byte{0x89, 'P', 'N', 'G'}},
+		{"/static/favicon.svg", "image/svg+xml", []byte("<svg")},
+		{"/static/favicon-32.png", "image/png", []byte{0x89, 'P', 'N', 'G'}},
+	}
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", tc.path, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, tc.ctPart) {
+			t.Fatalf("GET %s Content-Type = %q, want substring %q", tc.path, ct, tc.ctPart)
+		}
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("GET %s X-Content-Type-Options = %q, want nosniff", tc.path, got)
+		}
+		if !bytes.HasPrefix(rec.Body.Bytes(), tc.prefix) {
+			t.Fatalf("GET %s body missing expected magic prefix", tc.path)
+		}
+	}
+
+	// Admin login page embeds favicon links and the inline Droplane brand logo.
+	adminRec := httptest.NewRecorder()
+	srv.ServeHTTP(adminRec, httptest.NewRequest(http.MethodGet, "/admin", nil))
+	if adminRec.Code != http.StatusOK {
+		t.Fatalf("GET /admin = %d, want 200", adminRec.Code)
+	}
+	html := adminRec.Body.String()
+	for _, want := range []string{`rel="icon" type="image/svg+xml"`, `rel="apple-touch-icon"`, `class="brand-logo"`, `name="theme-color"`} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("GET /admin HTML missing %q", want)
+		}
+	}
+}
+
 var _ = io.Discard
 var _ = filepath.Join
