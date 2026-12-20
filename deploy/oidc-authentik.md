@@ -62,6 +62,8 @@ In **authentik Admin Interface → Applications → Providers → Create → OAu
 | Scopes (Property Mappings) | `openid`, `email`, `profile`, `groups` (`authentik default OAuth Mapping: OpenID 'openid' / 'email' / 'profile'`) |
 | Subject mode | Based on User's hashed ID (default) |
 
+> **authentik `2026.5+` API / Blueprint / Terraform note**: When creating an OAuth2 Provider outside the Web UI, explicitly set `grant_types: ["authorization_code"]` (and `redirect_uri_type: "authorization"`). Omitting `grant_types` via API leaves it as `[]`, causing `/application/o/authorize/` to reject logins with `invalid_request (The request is otherwise malformed)`.
+
 ### 2. Create the Application & Policy Binding in authentik
 In **authentik Admin Interface → Applications → Applications → Create**:
 - **Name**: `Droplane`
