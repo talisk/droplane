@@ -173,6 +173,14 @@
 <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 4h4v4"/><path d="M4 4h4v4"/><path d="M12 20v-6.5a3 3 0 0 1 .88-2.12L20 4"/><path d="M12 13.5a3 3 0 0 0-.88-2.12L4 4"/></svg>
 {{- end -}}
 
+{{- define "ico-terminal" -}}
+<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="m7.5 9.5 3 2.5-3 2.5"/><path d="M13 14.5h3.5"/></svg>
+{{- end -}}
+
+{{- define "ico-file-text" -}}
+<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 3.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-4.5-4.5Z"/><path d="M14 3.5V8h4.5"/><path d="M9 12.5h6M9 16h4"/></svg>
+{{- end -}}
+
 {{- define "ico-kind" -}}
 {{- if eq . "web" -}}{{template "ico-web"}}
 {{- else if eq . "android" -}}{{template "ico-android"}}

@@ -2,104 +2,183 @@
 
 # Droplane
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 [English README](README.md)
 
-**Droplane** 是一个 **MIT 开源协议、单二进制自托管** 的多端产物验收平台，配套 **本机统一 CLI** 与 **全局 Agent Skill**。本机任意项目构建出 **Web / Android / iOS（Ad-Hoc、TrollStore、TestFlight 三模式）** 产物后，一条命令或一句对话即可完成自动签名、公网部署，并生成不可猜测的公网验收链接与二维码，支持 TTL 自动过期清理。
+**Droplane** 是一个轻量、开源、可自托管的**测试包与预览页分发工具**。
 
-核心服务端采用 **Go + 纯 Go SQLite（无 CGO）+ 内嵌前端**，常驻内存仅约 **20–40 MiB**，可在 1–2 GiB 无 Swap 的轻量 VPS 上稳定运行。
+你在本地打完 **Web 静态包**、**Android APK** 或 **iOS 包**，执行一条命令（或者直接跟 AI 助手说一声），就会得到一个不可猜测的公网 HTTPS 链接和二维码；到期后自动下线并清理磁盘，不占服务器空间。
 
----
-
-## 支持的五种产物模式
-
-| 模式 | 本地输入 | 自动处理 / 签名 | 公网验收体验 |
-| --- | --- | --- | --- |
-| **Web 预览** (`web`) | `dist/` 等显式构建目录或 `.zip` | CLI 自动打包显式构建目录（过滤隐藏目录、密钥、证书、数据库，上传前检查已有 `.zip`），服务端基于 `os.Root` 防 Zip Slip / 软链 / 压缩炸弹安全解压，支持 SPA 回退 | 独立通配符子域名 `https://<token>.p.example.com/`（启用后主域 `/w/` 拒绝服务，彻底同源隔离）；单域名模式在 `/w/<token>/` 启用不透明源 CSP 沙箱 |
-| **Android APK** (`android`) | `.apk` | 有界解析二进制 `AndroidManifest.xml`（包名、版本号、SDK 要求、像素受限图标），检测 v1/v2/v3 签名标记（可选 `apksigner` 密码学验签与发布者证书校验） | 验收页（明确区分未验签标记与已验签状态）+ 二维码 + APK 直链下载 + 微信/企微/钉钉/飞书内置浏览器跳转提示 |
-| **iOS Ad-Hoc** (`ios-adhoc`) | `.xcarchive` / `.ipa` / `.app` | macOS 原生自动签名（`xcodebuild`/`codesign`），也支持服务端按需 `zsign`（MIT）重签；自动解析 `Info.plist` 与 `embedded.mobileprovision` | 一键 `itms-services://` OTA 安装、动态 `manifest.plist`、已授权测试机数量与脱敏 UDID 末四位、iOS 16+ 开发者模式引导 |
-| **iOS TrollStore** (`ios-trollstore`) | `.xcarchive` / `.ipa` / `.tipa` / `.app` | 自动剥离会过期的 `embedded.mobileprovision`，保留 Entitlements 并执行 Ad-Hoc 伪签（`codesign -s -` / `ldid`），打包 `.tipa` | 主按钮 `apple-magnifier://install?url=...` 一键唤起 TrollStore 安装 + 备用直接下载 `.tipa` 手动导入 |
-| **iOS TestFlight** (`ios-testflight`) | `.xcarchive` / `.ipa` / 仅元数据 | 通过 App Store Connect API（`.p8` 密钥，免密码与 2FA）调 `xcrun altool` 自动上传，并在平台登记统一验收卡 | 统一验收页与二维码，一键跳转 TestFlight 安装，与 Web/Android/Ad-Hoc/TrollStore 共用发布记录与通知 |
+服务端只有**单个 Go 二进制**（内置 SQLite 和 Web 管理台，内存占用约 20–40 MiB），1 GiB 内存的小鸡就能轻松跑起来。
 
 ---
 
-## 安全边界与生命周期治理
+## 能发什么
 
-- **高熵不可猜测短链**：每个发布生成 128 位随机输入、26 字符小写 Base32 编码的加密随机 token（天然兼容 URL 与大小写不敏感的 DNS 子域名）。
-- **零公网枚举面**：根路径 `/` 与未知路径直接 `404`；全部公网受令牌保护响应注入 `X-Robots-Tag: noindex, nofollow, noarchive`、`Referrer-Policy: no-referrer` 与 `Cache-Control: no-store`。
-- **同源隔离**：配置 `DROPLANE_PREVIEW_DOMAIN` 后，Web 静态预览仅运行在独立通配符子域 `*.<preview-domain>`，主域 `/w/*` 直接返回 `404`；单域名模式下 `/w/<token>/` 注入不透明源 CSP 沙箱以隔离 `/admin`。
-- **权限与项目分离**：`DROPLANE_ADMIN_TOKEN` 用于管理台、读取列表与撤销；只写 `DROPLANE_UPLOAD_TOKENS` 支持按项目限定范围（`app1+app2:secret`），不可读取详情或触发服务端重签；服务端重签需独立配置 `DROPLANE_SIGN_TOKENS`。
-- **自动过期与磁盘配额**：支持 `--ttl 24h/7d/30d/never`、单项目保留上限、全局磁盘配额与定时 GC；`droplane revoke <token>` 秒级下线返回 `410 Gone` 并删除底层文件。
-- **推送通知**：支持通用 JSON Webhook 与 **Bark** 推送。
+- **Web 预览（`web`）**：把 `dist/`、`build/` 等目录或 `.zip` 变成可直接打开的 HTTPS 预览页（支持 SPA 路由）。
+- **Android（`android`）**：上传 `.apk`，生成手机端下载页和二维码（内置微信/企微/钉钉跳转提示）。
+- **iOS Ad-Hoc（`ios-adhoc`）**：macOS 自动签名导出（也支持服务端可选 `zsign`），iPhone 相机扫码即可一键 `itms-services://` 安装。
+- **iOS TrollStore（`ios-trollstore`）**：自动去掉会过期的描述文件并伪签为 `.tipa`，提供一键 `apple-magnifier://` 安装按钮。
+- **iOS TestFlight（`ios-testflight`）**：支持自动上传并生成统一验收页与二维码。
+- **多端合集（`bundle`）**：把 Web / Android / iOS 打包成一个**万能分流二维码**（`/g/<token>`），不同手机扫码自动显示适合自己的安装按钮。
+
+所有链接均使用随机不可猜测的 Token，支持自动过期（`--ttl 24h`、`7d`、`30d`、`never`）；首页 `/` 直接返回 `404`，外人无法翻看你发过的包。
 
 ---
 
-## 快速开始
+## 部署服务端
 
-### 1. 本机安装 CLI 与全局 Agent Skill
+> **让 AI Agent 帮你部署？** 直接把 [skill/droplane-deploy/SKILL.md](skill/droplane-deploy/SKILL.md) 交给 Agent，或按下面 4 步照做即可。
+
+### 准备条件
+- 一台 Linux 服务器（1 GiB 内存足够）和至少一个已解析过来的域名（例如 `drop.example.com`）。
+- 服务端前面挂一层公网 HTTPS（iOS 扫码安装必须要求受信任的 HTTPS 证书）。
+- **可选**：再配一条泛解析 `*.p.example.com`，给每个 Web 预览分配独立子域名（`https://<token>.p.example.com/`）。如果嫌麻烦，把 `DROPLANE_PREVIEW_DOMAIN` 留空即可，Web 预览会自动走单域名 `/w/<token>/`。
+
+### 第 1 步：启动 Droplane
+
+下面两种方式**二选一**。
+
+#### 方式 A：Docker Compose（最省事）
 ```bash
-make install         # 安装到 ~/.local/bin/droplane
-make install-skill   # 安装全局 SKILL.md（自动关联 ~/.agents / ~/.claude / ~/.codex）
-droplane init        # 生成私有配置 ~/.config/droplane/config.toml (0600)
-droplane doctor      # 自检本机 Xcode/codesign/altool 工具链与服务端连通性
+git clone https://github.com/talisk/droplane.git && cd droplane
+umask 077 && cp deploy/env.example .env && chmod 600 .env
+```
+编辑 `.env`，至少填好这几项（密钥用 `openssl rand -hex 24` 生成）：
+```ini
+DROPLANE_BASE_URL=https://drop.example.com
+DROPLANE_PREVIEW_DOMAIN=p.example.com        # 单域名模式直接留空
+DROPLANE_ADMIN_TOKEN=<随机48位十六进制>        # 必填：管理 API 与首次登录 /admin
+DROPLANE_UPLOAD_TOKENS=<随机48位十六进制>      # 推荐：给开发机/CI 用的只写上传令牌
+DROPLANE_TRUST_PROXY=true
+DROPLANE_TRUSTED_PROXY_CIDRS=127.0.0.1/32,172.18.0.1/32 # 反代所在来源 IP
+```
+启动服务（监听本机 `127.0.0.1:8090`）：
+```bash
+docker compose up -d --build
 ```
 
-### 2. 启动服务端（支持多种灵活部署方式）
+#### 方式 B：单二进制 + `systemd`（最省内存，约 15–30 MiB）
+编译 Linux 静态二进制：
+```bash
+make build-linux-amd64   # ARM 服务器用 make build-linux-arm64
+```
+在目标服务器上安装并启动：
+```bash
+sudo useradd --system --home /var/lib/droplane --shell /usr/sbin/nologin droplane
+sudo install -d -o droplane -g droplane -m 0750 /var/lib/droplane
+sudo install -d -m 0755 /etc/droplane /opt/droplane/releases/v1
+sudo install -m 0755 bin/droplane-linux-amd64 /opt/droplane/releases/v1/droplane
+sudo ln -sfn /opt/droplane/releases/v1 /opt/droplane/current
+sudo ln -sfn /opt/droplane/current/droplane /usr/local/bin/droplane
 
-Droplane 不绑定单一运行形态、反代或身份提供方，可按需自由组合（完整部署矩阵见 [deploy/DEPLOYMENT.md](deploy/DEPLOYMENT.md)）：
+# 写入配置文件（0640），填好 DROPLANE_BASE_URL 与随机生成的 Token
+sudo install -o root -g droplane -m 0640 deploy/env.example /etc/droplane/env
+sudo nano /etc/droplane/env
 
-| 维度 | 支持的部署方式 | 模板与指南 |
+# 安装并启动 systemd 服务（监听 127.0.0.1:8090）
+sudo install -m 0644 deploy/droplane.service.example /etc/systemd/system/droplane.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now droplane.service
+```
+
+### 第 2 步：配置 HTTPS 反向代理到 `127.0.0.1:8090`
+
+按你服务器现有的反代任选其一：
+- **Caddy**（自动签证书，最推荐）：直接套用 [deploy/Caddyfile.example](deploy/Caddyfile.example)。
+- **Nginx**：套用 [deploy/nginx.conf.example](deploy/nginx.conf.example)（已配好 512m 上传上限和流式转发）。
+- **Cloudflare Tunnel / Tailscale Funnel / Traefik**：把 `https://drop.example.com` 转发到 `http://127.0.0.1:8090` 即可。
+
+> **注意**：开启了泛域名 `DROPLANE_PREVIEW_DOMAIN` 时，请保持主域名屏蔽 `/w/*`（模板里已经写好），避免上传的网页和管理台同源；使用单域名模式时删掉那段 `/w/*` 屏蔽规则即可。
+
+### 第 3 步：验证是否部署成功
+```bash
+# 1. 健康检查 -> 返回 200 {"status":"ok"}
+curl -fsS https://drop.example.com/healthz
+
+# 2. 首页隔离 -> 返回 404（不暴露内容列表）
+curl -s -o /dev/null -w '%{http_code}\n' https://drop.example.com/
+
+# 3. 打开管理后台
+# 浏览器访问 https://drop.example.com/admin
+```
+
+### 第 4 步：加固 `/admin` 登录
+1. 用 `DROPLANE_ADMIN_TOKEN` 首次登录 `https://drop.example.com/admin`。
+2. 进入 **安全与鉴权（`/admin/security`）**，创建独立账号密码并开启 TOTP 两步验证（记好 8 个备用恢复码），然后关闭“令牌网页登录”（不影响 CLI 和 API）。
+3. 如果要用单点登录（authentik、Authelia、Keycloak、Pocket ID），参考 [deploy/oidc-authentik.md](deploy/oidc-authentik.md)。
+4. 万一手机丢了或忘密码，直接在服务器上跑 `droplane admin reset-2fa --data-dir /var/lib/droplane` 或 `droplane admin reset-password` 即可解救。
+
+### 最常用的环境变量
+
+| 变量名 | 必填 | 作用 |
 | --- | --- | --- |
-| **运行方式** | 单文件静态二进制 + `systemd`（~15–30 MiB 内存），或 Docker / Docker Compose | [deploy/droplane.service.example](deploy/droplane.service.example)、[Dockerfile](Dockerfile)、[docker-compose.yml](docker-compose.yml) |
-| **反向代理与 TLS** | Caddy（自动 HTTPS / DNS-01 通配证书）、Nginx、Cloudflare Tunnel / Tailscale Funnel / Traefik | [deploy/Caddyfile.example](deploy/Caddyfile.example)、[deploy/nginx.conf.example](deploy/nginx.conf.example) |
-| **域名形态** | 通配预览子域（`*.p.example.com`，同源隔离 + 根路径 SPA），或**单域名模式**（留空 `DROPLANE_PREVIEW_DOMAIN`，自动走 `/w/<token>/`） | [deploy/env.example](deploy/env.example) |
-| **`/admin` 鉴权模型** | ① 反代限制仅 VPN/Tailnet/内网访问；② 公网独立账号 + TOTP 2FA（零外部依赖）；③ 公网 OIDC 单点登录；④ **混合双通道**（内网私网 authentik SSO + 公网独立账号/2FA，无需暴露 IdP） | [deploy/oidc-authentik.md](deploy/oidc-authentik.md) |
+| `DROPLANE_BASE_URL` | 是 | 服务公网 HTTPS 地址，如 `https://drop.example.com` |
+| `DROPLANE_ADMIN_TOKEN` | 是 | 管理员接口令牌（至少 16 位随机字符，用 `openssl rand -hex 24` 生成） |
+| `DROPLANE_PREVIEW_DOMAIN` | 否 | Web 预览泛域名（如 `p.example.com`）；不填则自动用单域名 `/w/<token>/` |
+| `DROPLANE_UPLOAD_TOKENS` | 否 | 只写上传令牌（逗号分隔，支持写成 `app1+app2:<密钥>` 限定项目） |
+| `DROPLANE_DEFAULT_TTL` | 否 | 默认过期时间（默认 `7d`） |
+| `DROPLANE_MAX_STORAGE_GB` | 否 | 产物最大磁盘占用上限（默认 `15` GiB） |
 
+完整配置项（OIDC、Bark/Webhook 通知、服务端 `zsign`、配额）见 [deploy/env.example](deploy/env.example)。
+
+---
+
+## 本机连接与日常使用
+
+### 1. 安装 CLI 并绑定服务器
 ```bash
-# 方式 A：单二进制直接运行
-DROPLANE_ADMIN_TOKEN="$(openssl rand -hex 24)" \
-DROPLANE_BASE_URL="https://drop.example.com" \
-DROPLANE_PREVIEW_DOMAIN="p.example.com" \
-droplane serve
-
-# 方式 B：Docker Compose（完整透传 Auth / OIDC / 存储配置）
-cp deploy/env.example .env
-# 编辑 .env 填入 DROPLANE_BASE_URL、DROPLANE_ADMIN_TOKEN 及可选 OIDC / 预览域
-docker compose up -d
+make install        # 安装本机 CLI 到 ~/.local/bin/droplane
+make install-skill  # 安装全套 3 个 AI Agent Skill 到 ~/.agents/skills/
+droplane init       # 生成 ~/.config/droplane/config.toml (权限 0600)
+```
+在 `~/.config/droplane/config.toml` 里填入你的服务器地址和 Token（或者直接登录部署好的 **`/admin/skills`** 页面，一键复制绑定命令），然后自检：
+```bash
+droplane doctor
 ```
 
-### 3. 任意项目一键发布
+### 2. 发布与清理
 ```bash
-# Web 静态预览
-droplane publish web ./dist --app my-web --ttl 7d --notes "新版首页"
-
-# Android APK
-droplane publish android ./app-release.apk --app my-app --ttl 7d
-
-# iOS Ad-Hoc 固定测试机 OTA
+# 发布单端产物
+droplane publish web ./dist --app my-web --ttl 7d --notes "新版登录页"
+droplane publish android ./app-release.apk --app my-app
 droplane publish ios ./build/App.xcarchive --mode adhoc --app my-app
-
-# iOS TrollStore 巨魔永久安装
 droplane publish ios ./build/App.xcarchive --mode trollstore --app my-app
+droplane publish ios ./build/App.xcarchive --mode testflight --tf-url https://testflight.apple.com/join/XXXX --app my-app
 
-# iOS TestFlight 上传并生成统一验收卡
-droplane publish ios ./build/App.xcarchive --mode testflight \
-  --tf-url https://testflight.apple.com/join/XXXXXXXX --app my-app
+# 一次发多端，生成同一个万能分流二维码
+droplane publish bundle --app my-app --web ./dist --android ./app-release.apk --ios-adhoc ./build/App.xcarchive
+
+# 查看和删除（需要管理员令牌）
+droplane list --app my-app
+droplane revoke <token>
+droplane group revoke --revoke-releases <group-token>
+droplane stats
 ```
+*（批量撤销、按保留份数清理旧包、手动磁盘 GC 也可以直接在 `/admin` 网页里点按钮完成。）*
 
 ---
 
-## 管理后台独立鉴权、2FA 与 OIDC（authentik）自部署接入
+## AI Agent Skills
 
-`/admin` 管理台提供应用部署概览、旧产物按保留数清理、批量撤销、发布组级联删除及独立安全中心（`/admin/security`）：
+Droplane 自带三套无状态 **Agent Skills**（适配 Claude Code、Codex、Cursor、Antigravity 等）。Skill 文件本身**不含服务器地址和密钥**，执行时自动读取本机的 `DROPLANE_SERVER` / `DROPLANE_TOKEN` 或 `~/.config/droplane/config.toml`。
 
-- **独立账号 + TOTP 2FA**：与 API Token 解耦的本地用户名与 PBKDF2-HMAC-SHA256（60 万轮）密码；内置 RFC 6238 TOTP 扫码绑定、防重放校验与 8 个一次性备用恢复码；支持查看与强制下线其他设备会话、登录失败限流、CSRF 防护，并可关闭 `DROPLANE_ADMIN_TOKEN` 网页登录（不影响 CLI / REST API）。
-- **自部署 OIDC 单点登录**：原生支持 OIDC Discovery + PKCE (`S256`) + JWKS (`RS256`/`PS256`/`ES256`) 验签与 `groups` / `email` / `subject` 白名单，可直接对接 **authentik**、Authelia、Keycloak、Pocket ID 等自托管身份提供方；回调地址为 `<DROPLANE_BASE_URL>/admin/auth/oidc/callback`。
-- **离线应急恢复 CLI**：`droplane admin hash-password`、`droplane admin reset-password`、`droplane admin reset-2fa`。
+| Skill | 文件 | 负责什么 | 需要什么权限 |
+| --- | --- | --- | --- |
+| **`droplane`** | [skill/droplane/SKILL.md](skill/droplane/SKILL.md) | 构建、签名并发布 Web / Android / iOS 包（支持 CLI 和免安装 `curl`） | `DROPLANE_UPLOAD_TOKENS`（推荐）或 `DROPLANE_ADMIN_TOKEN` |
+| **`droplane-manage`** | [skill/droplane-manage/SKILL.md](skill/droplane-manage/SKILL.md) | 查列表、搜包、单个/批量删除、删发布组、保留最新 N 个、磁盘 GC、清历史 | `DROPLANE_ADMIN_TOKEN` |
+| **`droplane-deploy`** | [skill/droplane-deploy/SKILL.md](skill/droplane-deploy/SKILL.md) | 服务器预检、部署、配 HTTPS/2FA/OIDC、升级、备份与离线救援 | 服务器 SSH / Docker 权限 |
 
-完整 authentik 接入步骤与环境变量模板见 [deploy/oidc-authentik.md](deploy/oidc-authentik.md) 与 [deploy/env.example](deploy/env.example)。
+**获取方式（二选一）：**
+1. 源码仓安装：直接执行 `make install-skill`。
+2. 从已部署的管理台获取：登录 **`/admin/skills`**，可直接下载单个 `SKILL.md`、打包下载 `droplane-skills.zip`，并复制已填好当前服务器地址的安全绑定命令。
 
 ---
 
-## 协议
+## 更多文档
 
-本项目基于 **MIT License** 开源，详见 [LICENSE](LICENSE)。
+- [deploy/DEPLOYMENT.md](deploy/DEPLOYMENT.md) — 完整部署方案对比、无停机升级、加密备份与恢复
+- [deploy/oidc-authentik.md](deploy/oidc-authentik.md) — TOTP 两步验证与 OIDC 单点登录配置（authentik / Authelia / Keycloak / Pocket ID）
+- [deploy/preflight.sh](deploy/preflight.sh) — 上线前远程主机只读体检脚本
+- [LICENSE](LICENSE) — MIT 开源协议

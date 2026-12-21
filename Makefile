@@ -28,13 +28,15 @@ install: build
 	@echo "Installed $(HOME)/.local/bin/droplane"
 
 install-skill:
-	@mkdir -p "$(HOME)/.agents/skills/droplane"
-	install -m 0644 skill/droplane/SKILL.md "$(HOME)/.agents/skills/droplane/SKILL.md"
-	@if [ -d "$(HOME)/.claude/skills" ]; then ln -sfn "$(HOME)/.agents/skills/droplane" "$(HOME)/.claude/skills/droplane"; fi
-	@if [ -d "$(HOME)/.codex/skills" ]; then ln -sfn "$(HOME)/.agents/skills/droplane" "$(HOME)/.codex/skills/droplane"; fi
-	@if [ -d "$(HOME)/.cursor/skills" ]; then ln -sfn "$(HOME)/.agents/skills/droplane" "$(HOME)/.cursor/skills/droplane"; fi
-	@if [ -d "$(HOME)/.gemini/config/skills" ]; then ln -sfn "$(HOME)/.agents/skills/droplane" "$(HOME)/.gemini/config/skills/droplane"; fi
-	@echo "Installed global Droplane skill to $(HOME)/.agents/skills/droplane/SKILL.md"
+	@for s in droplane droplane-manage droplane-deploy; do \
+		mkdir -p "$(HOME)/.agents/skills/$$s"; \
+		install -m 0644 "skill/$$s/SKILL.md" "$(HOME)/.agents/skills/$$s/SKILL.md"; \
+		if [ -d "$(HOME)/.claude/skills" ]; then ln -sfn "$(HOME)/.agents/skills/$$s" "$(HOME)/.claude/skills/$$s"; fi; \
+		if [ -d "$(HOME)/.codex/skills" ]; then ln -sfn "$(HOME)/.agents/skills/$$s" "$(HOME)/.codex/skills/$$s"; fi; \
+		if [ -d "$(HOME)/.cursor/skills" ]; then ln -sfn "$(HOME)/.agents/skills/$$s" "$(HOME)/.cursor/skills/$$s"; fi; \
+		if [ -d "$(HOME)/.gemini/config/skills" ]; then ln -sfn "$(HOME)/.agents/skills/$$s" "$(HOME)/.gemini/config/skills/$$s"; fi; \
+	done
+	@echo "Installed global Droplane skills (droplane, droplane-manage, droplane-deploy) to $(HOME)/.agents/skills/"
 
 clean:
 	rm -rf bin/

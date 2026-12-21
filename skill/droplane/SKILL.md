@@ -226,9 +226,14 @@ Parse the JSON response and report clearly:
    - *Legacy iOS TrollStore (14.0–17.0 ONLY)*: Requires **TrollStore → Settings → URL Scheme Enabled** ON (run **Rebuild Icon Cache** if it opens stock Magnifier); otherwise download `.tipa` via the landing page and share to TrollStore.
    - *Android*: Open in system browser and allow installing unknown apps.
 
-### 6. Lifecycle Management (Admin Token Only)
+### 6. Companion Skills (Cleanup, Maintenance & Server Deployment)
 
-- List recent releases: `droplane list --app <slug>` (or `GET ${DROPLANE_SERVER}/api/v1/releases`)
-- Revoke a single release: `droplane revoke <token>` (or `DELETE ${DROPLANE_SERVER}/api/v1/releases/<token>`)
-- Revoke a release group (and optionally all child releases): `droplane group revoke --revoke-releases <group-token>` (or `DELETE ${DROPLANE_SERVER}/api/v1/groups/<group-token>?revoke_releases=1`)
-- Check server storage quota: `droplane stats` (or `GET ${DROPLANE_SERVER}/api/v1/stats`)
+This skill focuses on **building, signing, and publishing** artifacts. For other lifecycle operations, use the dedicated companion skills:
+
+- **Artifact inspection, deletion, retention pruning, disk GC, & history purge** → use **`droplane-manage`** (`skill/droplane-manage/SKILL.md`). Quick single-item admin commands:
+  - List recent releases: `droplane list --app <slug>` (or `GET ${DROPLANE_SERVER}/api/v1/releases`)
+  - Revoke a single release: `droplane revoke <token>` (or `DELETE ${DROPLANE_SERVER}/api/v1/releases/<token>`)
+  - Revoke a release group (optionally cascade-deleting child releases): `droplane group revoke --revoke-releases <group-token>` (or `DELETE ${DROPLANE_SERVER}/api/v1/groups/<group-token>?revoke_releases=1`)
+  - Check server storage quota: `droplane stats` (or `GET ${DROPLANE_SERVER}/api/v1/stats`)
+- **Deploying, upgrading, configuring reverse proxy/OIDC/2FA, backing up, or recovering a Droplane server** → use **`droplane-deploy`** (`skill/droplane-deploy/SKILL.md`).
+- **Downloading skills & server-binding snippets from a deployed instance** → sign in to `${DROPLANE_SERVER}/admin/skills`.

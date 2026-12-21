@@ -2,111 +2,183 @@
 
 # Droplane
 
-[![CI](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [中文文档](README.zh-CN.md)
 
-**Droplane** is an ultra-lightweight, MIT-licensed, self-hosted **artifact acceptance platform + unified CLI + AI Agent Skill**. Publish local **Web**, **Android**, and **iOS (Ad-Hoc OTA, TrollStore, and TestFlight)** builds with a single command and hand stakeholders an unguessable HTTPS link & QR code that automatically expires.
+**Droplane** is a lightweight, self-hosted tool for sharing preview builds with your team or testers.
 
-Designed as a **single Go binary** with pure-Go SQLite, embedded Web UI, zero external runtime dependencies, and a ~20–40 MiB RAM footprint (runs comfortably on a 1–2 GiB VPS without swap).
+Build a **Web site**, **Android APK**, or **iOS app**, run one command (or ask your AI coding assistant), and get a private HTTPS link + QR code that cleans itself up after it expires.
 
----
-
-## Features
-
-| Artifact Mode | Input | Signing / Processing | Public QA Experience |
-| --- | --- | --- | --- |
-| **Web Preview** (`web`) | `dist/` directory or `.zip` | Auto-packs explicit build dir (skips dotfiles/keys/DBs, inspects `.zip` before upload), Zip Slip & zip-bomb safe `os.Root` extraction, SPA fallback | Wildcard subdomain (`https://<token>.p.example.com/`) with main-origin `/w/` blocked for full origin isolation (or CSP-sandboxed `/w/<token>/` in single-domain mode) |
-| **Android** (`android`) | `.apk` | Parses binary `AndroidManifest.xml` (package, versionName/Code, min/target SDK, bounded icon) + v1/v2/v3 marker detection (optional `apksigner` verification & publisher pinning) | Mobile landing page (clearly separating unverified markers vs verified signatures) + QR code + direct APK download + in-app browser guard |
-| **iOS Ad-Hoc** (`ios-adhoc`) | `.xcarchive`, `.ipa`, `.app` | Auto-exports/signs natively on macOS (`xcodebuild`/`codesign`), or optional Linux server `zsign` (MIT); parses `Info.plist` & `embedded.mobileprovision` | `itms-services://` OTA one-tap install, dynamic `manifest.plist`, masked authorized UDID list, iOS 16+ Developer Mode guide |
-| **iOS TrollStore** (`ios-trollstore`) | `.xcarchive`, `.ipa`, `.tipa`, `.app` | Strips expiring `embedded.mobileprovision`, preserves entitlements, ad-hoc signs (`codesign -s -` / `ldid`), outputs `.tipa` | One-tap `apple-magnifier://install?url=...` button + direct `.tipa` download fallback |
-| **iOS TestFlight** (`ios-testflight`) | `.xcarchive`, `.ipa`, or link | Exports & uploads via `xcrun altool` using App Store Connect API `.p8` key, registers unified release card | Unified landing page & QR code redirecting straight to TestFlight |
-
-### Security & Lifecycle by Default
-- **Unguessable tokens**: 128-bit cryptographically random tokens encoded as 26-character lowercase Base32 (safe for both URLs and DNS subdomains).
-- **Zero public enumeration**: `/` and unknown paths return `404`. All token-gated public responses send `X-Robots-Tag: noindex, nofollow, noarchive`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`.
-- **Origin isolation**: When `DROPLANE_PREVIEW_DOMAIN` is configured, Web previews run exclusively on `*.<preview-domain>` and primary-domain `/w/*` requests are refused (`404`); in single-domain mode, `/w/<token>/` enforces an opaque-origin CSP sandbox.
-- **Separated & project-scoped tokens**: Distinct `DROPLANE_ADMIN_TOKEN` (full admin & read/list/revoke API), write-only `DROPLANE_UPLOAD_TOKENS` (supports `app1+app2:secret` project scoping; cannot read releases/groups or invoke server resigning), and dedicated `DROPLANE_SIGN_TOKENS` for server-side `zsign`.
-- **Automatic TTL & disk quota GC**: Releases expire automatically (`--ttl 24h`, `7d`, `30d`, `never`), per-app retention trims old builds, and global storage caps prevent VPS disk exhaustion.
-- **Notifications**: Built-in generic JSON Webhook and **Bark** push notification support.
+It ships as a **single Go binary** (built-in SQLite + Web UI, ~20–40 MiB RAM), so it runs comfortably on the smallest VPS.
 
 ---
 
-## Quick Start
+## What It Publishes
 
-### 1. Run the Server (Flexible Deployment Options)
+- **Web (`web`)**: Turns a build folder (`dist/`, `build/`, etc.) or `.zip` into a live HTTPS preview URL (supports SPA routing).
+- **Android (`android`)**: Uploads an `.apk` and generates a mobile install page + QR code.
+- **iOS Ad-Hoc (`ios-adhoc`)**: Signs/exports on macOS (or via optional server `zsign`) and gives testers a one-tap `itms-services://` OTA install QR code.
+- **iOS TrollStore (`ios-trollstore`)**: Strips the expiring profile, ad-hoc signs a `.tipa`, and serves a one-tap `apple-magnifier://` install button.
+- **iOS TestFlight (`ios-testflight`)**: Uploads via `xcrun altool` (optional) and creates a matching release card + QR code.
+- **Multi-OS Bundle (`bundle`)**: Combines Web + Android + iOS builds into **one smart QR code** (`/g/<token>`) that automatically shows each phone the right install button.
 
-Droplane supports multiple hosting runtimes, reverse proxies, DNS topologies, and `/admin` authentication models — see the full matrix in [deploy/DEPLOYMENT.md](deploy/DEPLOYMENT.md):
+Every link uses a random unguessable token, expires automatically (`--ttl 24h`, `7d`, `30d`, `never`), and returns `404` on `/` so nothing can be browsed or listed publicly.
 
-| Dimension | Supported Options | Templates / Guides |
+---
+
+## Deploy the Server
+
+> **Deploying with an AI Agent?** Point your agent to [skill/droplane-deploy/SKILL.md](skill/droplane-deploy/SKILL.md) (or let it follow the 4 steps below directly).
+
+### Prerequisites
+- A Linux server (1 GiB RAM is plenty) with a domain pointing to it (e.g. `drop.example.com`).
+- Public HTTPS in front of Droplane (required for iOS OTA installs and secure cookies).
+- **Optional**: a wildcard DNS record `*.p.example.com` if you want isolated subdomain previews (`https://<token>.p.example.com/`). If you skip it, leave `DROPLANE_PREVIEW_DOMAIN` empty and Web previews work on the same domain under `/w/<token>/`.
+
+### Step 1: Start Droplane
+
+Choose **either** Docker Compose or a single static binary (`systemd`).
+
+#### Option A: Docker Compose (Fastest)
+```bash
+git clone https://github.com/talisk/droplane.git && cd droplane
+umask 077 && cp deploy/env.example .env && chmod 600 .env
+```
+Edit `.env` and set at least these values (generate secrets with `openssl rand -hex 24`):
+```ini
+DROPLANE_BASE_URL=https://drop.example.com
+DROPLANE_PREVIEW_DOMAIN=p.example.com        # leave empty for single-domain mode
+DROPLANE_ADMIN_TOKEN=<random-48-hex-chars>   # required: admin API & initial /admin login
+DROPLANE_UPLOAD_TOKENS=<random-48-hex-chars> # recommended: upload-only token for devs/CI
+DROPLANE_TRUST_PROXY=true
+DROPLANE_TRUSTED_PROXY_CIDRS=127.0.0.1/32,172.18.0.1/32 # your reverse proxy peer IP
+```
+Start the container (listens on `127.0.0.1:8090`):
+```bash
+docker compose up -d --build
+```
+
+#### Option B: Single Static Binary + `systemd` (~15–30 MiB RAM)
+Build the binary (on your machine or the server):
+```bash
+make build-linux-amd64   # or: make build-linux-arm64
+```
+Install on the Linux server:
+```bash
+sudo useradd --system --home /var/lib/droplane --shell /usr/sbin/nologin droplane
+sudo install -d -o droplane -g droplane -m 0750 /var/lib/droplane
+sudo install -d -m 0755 /etc/droplane /opt/droplane/releases/v1
+sudo install -m 0755 bin/droplane-linux-amd64 /opt/droplane/releases/v1/droplane
+sudo ln -sfn /opt/droplane/releases/v1 /opt/droplane/current
+sudo ln -sfn /opt/droplane/current/droplane /usr/local/bin/droplane
+
+# Create /etc/droplane/env (0640) — fill in DROPLANE_BASE_URL and generated tokens
+sudo install -o root -g droplane -m 0640 deploy/env.example /etc/droplane/env
+sudo nano /etc/droplane/env
+
+# Install & start systemd service (listens on 127.0.0.1:8090)
+sudo install -m 0644 deploy/droplane.service.example /etc/systemd/system/droplane.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now droplane.service
+```
+
+### Step 2: Put HTTPS in Front of `127.0.0.1:8090`
+
+Pick whichever reverse proxy you already use:
+- **Caddy** (easiest auto-HTTPS): start from [deploy/Caddyfile.example](deploy/Caddyfile.example).
+- **Nginx**: start from [deploy/nginx.conf.example](deploy/nginx.conf.example) (keeps streaming uploads enabled and sets `client_max_body_size 512m`).
+- **Cloudflare Tunnel / Tailscale Funnel / Traefik**: forward `https://drop.example.com` → `http://127.0.0.1:8090`.
+
+> **Important**: If you use wildcard `DROPLANE_PREVIEW_DOMAIN`, keep `/w/*` blocked on your main domain (already set in both proxy templates) so uploaded Web pages never share an origin with `/admin`. If you use single-domain mode, remove that `/w/*` block.
+
+### Step 3: Verify Deployment
+```bash
+# 1. Health check -> expects 200 {"status":"ok"}
+curl -fsS https://drop.example.com/healthz
+
+# 2. Root path -> expects 404 (no public listing)
+curl -s -o /dev/null -w '%{http_code}\n' https://drop.example.com/
+
+# 3. Admin console -> open in your browser
+# https://drop.example.com/admin
+```
+
+### Step 4: Secure `/admin`
+1. Open `https://drop.example.com/admin` and sign in once with `DROPLANE_ADMIN_TOKEN`.
+2. Go to **安全与鉴权 (`/admin/security`)** to create a username/password + TOTP 2FA (save the 8 recovery codes), then disable token web login (CLI & API tokens keep working).
+3. Want SSO instead (authentik, Authelia, Keycloak, Pocket ID)? See [deploy/oidc-authentik.md](deploy/oidc-authentik.md).
+4. Locked out later? Run `droplane admin reset-2fa --data-dir /var/lib/droplane` or `droplane admin reset-password` directly on the server.
+
+### Essential Environment Variables
+
+| Variable | Required | What it does |
 | --- | --- | --- |
-| **Runtime** | Single static Go binary + `systemd` (~15–30 MiB RAM), or Docker / Docker Compose | [deploy/droplane.service.example](deploy/droplane.service.example), [Dockerfile](Dockerfile), [docker-compose.yml](docker-compose.yml) |
-| **Reverse Proxy & TLS** | Caddy (auto HTTPS / DNS-01), Nginx, Cloudflare Tunnel / Tailscale Funnel / Traefik | [deploy/Caddyfile.example](deploy/Caddyfile.example), [deploy/nginx.conf.example](deploy/nginx.conf.example) |
-| **Domain Topology** | Wildcard preview domain (`*.p.example.com`) for origin-isolated SPAs, **or** single-domain mode (`/w/<token>/`, leave `DROPLANE_PREVIEW_DOMAIN` empty) | [deploy/env.example](deploy/env.example) |
-| **`/admin` Auth** | 1) Private `/admin` behind VPN/Tailscale; 2) Public Standalone Account + TOTP 2FA; 3) Public OIDC SSO-only; 4) **Hybrid Dual-Mode** (Private LAN/Tailnet OIDC SSO + Public Standalone 2FA) | [deploy/oidc-authentik.md](deploy/oidc-authentik.md) |
+| `DROPLANE_BASE_URL` | Yes | Public HTTPS URL of your server, e.g. `https://drop.example.com` |
+| `DROPLANE_ADMIN_TOKEN` | Yes | Full-access API token (`>= 16` random chars via `openssl rand -hex 24`) |
+| `DROPLANE_PREVIEW_DOMAIN` | No | Wildcard domain for Web previews (e.g. `p.example.com`); leave empty for `/w/<token>/` |
+| `DROPLANE_UPLOAD_TOKENS` | No | Write-only upload tokens (comma-separated; supports `app1+app2:<secret>` scoping) |
+| `DROPLANE_DEFAULT_TTL` | No | Default expiration for uploads (`7d` by default) |
+| `DROPLANE_MAX_STORAGE_GB` | No | Disk cap for stored builds (`15` GiB by default) |
 
-#### Option A: Single Binary / systemd
-```bash
-make build
-DROPLANE_ADMIN_TOKEN="$(openssl rand -hex 24)" \
-DROPLANE_BASE_URL="https://drop.example.com" \
-DROPLANE_PREVIEW_DOMAIN="p.example.com" \
-./bin/droplane serve
-```
+See [deploy/env.example](deploy/env.example) for all options (OIDC, Bark/Webhook notifications, `zsign`, quotas).
 
-#### Option B: Docker Compose
-```bash
-cp deploy/env.example .env
-# Edit .env (set DROPLANE_BASE_URL, DROPLANE_ADMIN_TOKEN, and optional preview domain / OIDC)
-docker compose up -d
-```
+---
 
-### 2. Install the Local CLI & Agent Skill
+## Connect Your Machine & Publish
+
+### 1. Install CLI & Connect to Your Server
 ```bash
 make install        # installs ~/.local/bin/droplane
-make install-skill  # installs ~/.agents/skills/droplane/SKILL.md (+ Claude/Codex symlinks)
-droplane init       # creates ~/.config/droplane/config.toml (mode 0600)
-droplane doctor     # verifies local Xcode/codesign/altool & server connectivity
+make install-skill  # installs all 3 AI Agent Skills to ~/.agents/skills/
+droplane init       # creates ~/.config/droplane/config.toml (chmod 600)
+```
+Put your server URL and token into `~/.config/droplane/config.toml` (or open **`/admin/skills`** on your deployed server to copy a ready-to-run bind command), then check everything works:
+```bash
+droplane doctor
 ```
 
-### 3. Publish from Any Project
+### 2. Publish & Clean Up
 ```bash
-# Web static build
-droplane publish web ./dist --app my-web --ttl 7d --notes "Login redesign"
-
-# Android APK
-droplane publish android ./app-release.apk --app my-app --ttl 7d
-
-# iOS Ad-Hoc OTA (auto-signs .xcarchive on macOS)
+# Publish Web, Android, or iOS
+droplane publish web ./dist --app my-web --ttl 7d --notes "Login page"
+droplane publish android ./app-release.apk --app my-app
 droplane publish ios ./build/App.xcarchive --mode adhoc --app my-app
-
-# iOS TrollStore (strips profile, pseudo-signs, packs .tipa)
 droplane publish ios ./build/App.xcarchive --mode trollstore --app my-app
+droplane publish ios ./build/App.xcarchive --mode testflight --tf-url https://testflight.apple.com/join/XXXX --app my-app
 
-# iOS TestFlight (uploads via xcrun altool ASC API key + registers landing card)
-droplane publish ios ./build/App.xcarchive --mode testflight \
-  --tf-url https://testflight.apple.com/join/XXXXXXXX --app my-app
+# Publish multiple platforms under ONE smart QR code
+droplane publish bundle --app my-app --web ./dist --android ./app-release.apk --ios-adhoc ./build/App.xcarchive
 
-# Manage releases
+# List, inspect, and delete releases (requires Admin Token)
 droplane list --app my-app
 droplane revoke <token>
+droplane group revoke --revoke-releases <group-token>
 droplane stats
 ```
+*(You can also prune old builds, run disk GC, and batch-delete from the web UI at `/admin`.)*
 
 ---
 
-## Admin Console Auth, 2FA & Self-Hosted OIDC (authentik)
+## AI Agent Skills
 
-The `/admin` console provides full app/release inventory, storage & orphan auditing, retention-based pruning, batch revocation, and dedicated security management (`/admin/security`):
+Droplane includes three ready-to-use **Agent Skills** (for Claude Code, Codex, Cursor, Antigravity, etc.). Skill files contain **no server URLs or secrets** — they automatically read `DROPLANE_SERVER`/`DROPLANE_TOKEN` or `~/.config/droplane/config.toml`.
 
-- **Standalone Auth + TOTP 2FA**: Create an independent admin username & PBKDF2-HMAC-SHA256 (600k) password, enroll RFC 6238 TOTP 2FA with replay protection and 8 one-time recovery codes, manage active sessions, and disable raw `DROPLANE_ADMIN_TOKEN` web login (while keeping CLI/API tokens untouched).
-- **Self-Hosted OIDC SSO**: Native OIDC Authorization Code + PKCE (`S256`) + JWKS (`RS256`/`PS256`/`ES256`) verification + `groups`/`email`/`subject` allowlists for **authentik**, Authelia, Keycloak, Pocket ID, etc. Register `<DROPLANE_BASE_URL>/admin/auth/oidc/callback` and set `DROPLANE_OIDC_ISSUER` + `DROPLANE_OIDC_CLIENT_ID` (+ `DROPLANE_OIDC_CLIENT_SECRET`).
-- **Offline Recovery CLI**: `droplane admin hash-password`, `droplane admin reset-password`, and `droplane admin reset-2fa`.
+| Skill | File | Use it for | Credential needed |
+| --- | --- | --- | --- |
+| **`droplane`** | [skill/droplane/SKILL.md](skill/droplane/SKILL.md) | Build, sign, and publish Web / Android / iOS builds (works with CLI or zero-install `curl`) | `DROPLANE_UPLOAD_TOKENS` (recommended) or `DROPLANE_ADMIN_TOKEN` |
+| **`droplane-manage`** | [skill/droplane-manage/SKILL.md](skill/droplane-manage/SKILL.md) | List, search, revoke, cascade-delete groups, prune old versions, run disk GC, purge history | `DROPLANE_ADMIN_TOKEN` |
+| **`droplane-deploy`** | [skill/droplane-deploy/SKILL.md](skill/droplane-deploy/SKILL.md) | Deploy, configure HTTPS/OIDC/2FA, upgrade, back up, or recover a Droplane server | Server SSH / Docker access |
 
-Full step-by-step setup guide: [deploy/oidc-authentik.md](deploy/oidc-authentik.md).
+**Two ways to install them:**
+1. From this repo: run `make install-skill`.
+2. From any deployed Droplane server: sign in to **`/admin/skills`** to download individual `SKILL.md` files, grab `droplane-skills.zip`, or copy the pre-filled server-binding command.
 
 ---
 
-## License
+## More Docs
 
-MIT License — see [LICENSE](LICENSE). Built clean-room in Go using only MIT/BSD/Apache-2.0 dependencies.
+- [deploy/DEPLOYMENT.md](deploy/DEPLOYMENT.md) — Full deployment matrix, upgrades, backups, and recovery
+- [deploy/oidc-authentik.md](deploy/oidc-authentik.md) — TOTP 2FA and OIDC SSO setup (authentik, Authelia, Keycloak, Pocket ID)
+- [deploy/preflight.sh](deploy/preflight.sh) — Read-only pre-deploy check for remote Linux servers
+- [LICENSE](LICENSE) — MIT License

@@ -7,6 +7,7 @@ COPY go.mod go.sum ./
 RUN go mod download && go mod verify
 COPY cmd ./cmd
 COPY internal ./internal
+COPY skill ./skill
 ARG VERSION=0.1.0
 ARG COMMIT=docker
 RUN CGO_ENABLED=0 go build \

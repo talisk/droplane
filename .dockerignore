@@ -10,6 +10,8 @@
 !internal/server/ui/static/*.svg
 !internal/server/ui/static/*.png
 !internal/server/ui/static/*.ico
+!skill/embed.go
+!skill/*/SKILL.md
 
 # Exclude Go tests from production image build context.
 **/*_test.go

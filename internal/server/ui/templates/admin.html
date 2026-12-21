@@ -85,6 +85,7 @@
         </a>
         <nav class="nav-tabs" aria-label="控制台导航">
           <a class="nav-tab is-active" href="/admin">{{template "ico-layers"}}<span>部署总览</span></a>
+          <a class="nav-tab" href="/admin/skills">{{template "ico-terminal"}}<span>Agent Skills</span></a>
           <a class="nav-tab" href="/admin/security">{{template "ico-shield"}}<span>安全与鉴权</span></a>
         </nav>
       </div>
@@ -208,6 +209,10 @@
             Webhook {{if .Runtime.WebhookEnabled}}已启用{{else}}未配置{{end}} ·
             zsign {{if .Runtime.ZSignEnabled}}已启用{{else}}未配置{{end}}
           </div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">AI Agent 集成</div>
+          <div class="meta-val"><a class="link-action" href="/admin/skills">获取 Agent Skills 与服务器绑定命令 →</a></div>
         </div>
       </div>
     </details>
@@ -497,7 +502,7 @@
           </thead>
           <tbody>
             {{if not .Releases}}
-              <tr><td colspan="9" class="empty-cell"><div class="empty-state">{{template "ico-box"}}<div>暂无匹配的部署产物，可使用 <code>droplane publish</code> 推送新版本或调整筛选条件。</div></div></td></tr>
+              <tr><td colspan="9" class="empty-cell"><div class="empty-state">{{template "ico-box"}}<div>暂无匹配的部署产物，可使用 <code>droplane publish</code> 推送新版本、调整筛选条件，或前往 <a class="link-action" href="/admin/skills">Agent Skills</a> 绑定 AI 助手。</div></div></td></tr>
             {{end}}
             {{range .Releases}}
             <tr>

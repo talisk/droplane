@@ -2,6 +2,8 @@
 
 Droplane is built to adapt cleanly to different self-hosted environments without forcing a single hosting stack, reverse proxy, DNS setup, or identity provider. Pick one choice from each axis below and combine them freely.
 
+> **AI Agent Deployment Skill**: To drive host preflight, installation, reverse-proxy TLS, `/admin` auth hardening, upgrades, or offline recovery with an AI coding assistant, use [skill/droplane-deploy/SKILL.md](../skill/droplane-deploy/SKILL.md). Once deployed, sign in to **`/admin/skills`** to download all bundled Agent Skills (`droplane`, `droplane-manage`, `droplane-deploy`) and copy ready-to-run server-binding commands.
+
 ---
 
 ## 1. Choose Your Runtime

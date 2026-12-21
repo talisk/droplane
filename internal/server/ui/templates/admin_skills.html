@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow, noarchive">
+  <title>Agent Skills · Droplane Console</title>
+  {{template "head-assets"}}
+</head>
+<body>
+  <div class="wrap-wide">
+    <div class="brand-bar">
+      <div style="display:flex; align-items:center; flex-wrap:wrap; gap:8px;">
+        <a class="brand-mark" href="/admin">
+          {{template "brand-logo"}}
+          <span>Droplane</span>
+          <span class="brand-sep">/</span>
+          <span class="brand-env">Console</span>
+        </a>
+        <nav class="nav-tabs" aria-label="控制台导航">
+          <a class="nav-tab" href="/admin">{{template "ico-layers"}}<span>部署总览</span></a>
+          <a class="nav-tab is-active" href="/admin/skills">{{template "ico-terminal"}}<span>Agent Skills</span></a>
+          <a class="nav-tab" href="/admin/security">{{template "ico-shield"}}<span>安全与鉴权</span></a>
+        </nav>
+      </div>
+      <div class="brand-meta">
+        <span class="badge">{{template "ico-user"}}{{.Session.DisplayName}} · {{authMethodLabel .Session.AuthMethod}}</span>
+        <span class="mono">{{.Runtime.Version}}{{if and .Runtime.Commit (ne .Runtime.Commit .Runtime.Version)}} ({{shortSHA .Runtime.Commit}}){{end}}</span>
+        <a href="/admin/skills/bundle.zip" class="btn btn-primary btn-sm">{{template "ico-download"}}<span>下载全部 Skills (ZIP)</span></a>
+        <form method="post" action="/admin/logout" style="margin:0;">
+          <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
+          <button type="submit" class="btn btn-ghost btn-sm">{{template "ico-logout"}}<span>退出</span></button>
+        </form>
+      </div>
+    </div>
+
+    <!-- Instance Binding Summary -->
+    <div class="stats-grid" style="grid-template-columns: repeat(4, minmax(0, 1fr));">
+      <div class="stat-card">
+        <div class="stat-head">
+          <div class="meta-label">内置 Agent Skills</div>
+          <span class="stat-ico">{{template "ico-terminal"}}</span>
+        </div>
+        <div class="stat-num">{{len .Skills}} <span class="stat-unit">套场景</span></div>
+        <div class="stat-sub">产物发布 · 清理维护 · 服务部署</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-head">
+          <div class="meta-label">当前实例服务基址</div>
+          <span class="stat-ico">{{template "ico-web"}}</span>
+        </div>
+        <div class="stat-num mono" style="font-size: 13.5px; margin-top: 9px; overflow-wrap: anywhere;">{{.Runtime.BaseURL}}</div>
+        <div class="stat-sub">本机配置绑定至此源 · 禁止跨源发送令牌</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-head">
+          <div class="meta-label">接口令牌配置</div>
+          <span class="stat-ico">{{template "ico-key"}}</span>
+        </div>
+        <div class="stat-num" style="font-size: 18px; margin-top: 8px;">{{.Runtime.UploadTokenCount}} <span class="stat-unit">只写</span> · {{.Runtime.SignTokenCount}} <span class="stat-unit">签名</span></div>
+        <div class="stat-sub">页面与下载包均不含明文密钥</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-head">
+          <div class="meta-label">Web 预览路由 / 默认 TTL</div>
+          <span class="stat-ico">{{template "ico-sliders"}}</span>
+        </div>
+        <div class="stat-num mono" style="font-size: 13.5px; margin-top: 9px;">{{if .Runtime.PreviewDomain}}*.{{.Runtime.PreviewDomain}}{{else}}/w/&lt;token&gt;/{{end}}</div>
+        <div class="stat-sub">默认有效期 {{formatDuration .Runtime.DefaultTTL}}</div>
+      </div>
+    </div>
+
+    <!-- How Skills Connect to This Server -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">{{template "ico-sliders"}}<span>将 AI Agent Skill 关联到当前服务器</span></h2>
+        <span class="panel-sub">Skill 文件本身不含密钥，通过本机私有配置（0600）或环境变量动态关联</span>
+      </div>
+      <div class="panel-body">
+        <p class="subtitle" style="margin: 0 0 14px; font-size: 13px; color: var(--text-secondary);">
+          三套 Skill 均内嵌于当前二进制，可直接下载并安装到任意开发机（支持 Claude Code、Codex、Cursor、Antigravity 等）。
+          关联关系由本机 <code>~/.config/droplane/config.toml</code> 或环境变量 <code>DROPLANE_SERVER</code> + <code>DROPLANE_TOKEN</code> 决定：
+          发布推荐绑定最小权限的 <code>DROPLANE_UPLOAD_TOKENS</code>，清理/删除需使用 <code>DROPLANE_ADMIN_TOKEN</code>。
+        </p>
+
+        <div class="skill-steps">
+          <div class="code-block-wrap">
+            <div class="code-block-head">
+              <span class="code-block-title">1. 安装全部 3 套 Skills（下载上方 ZIP 后在终端解压并建立软链，或在源码仓执行 <code>make install-skill</code>）</span>
+              <div class="row-actions">
+                <a href="/admin/skills/bundle.zip" class="btn btn-secondary btn-xs">{{template "ico-download"}}<span>下载 ZIP</span></a>
+                <button type="button" class="btn btn-secondary btn-xs" data-copy-target="cmd-install">{{template "ico-copy"}}<span data-copy-label>复制命令</span></button>
+              </div>
+            </div>
+            <pre id="cmd-install" class="code-pre"><code>{{.InstallBundleCmd}}</code></pre>
+          </div>
+
+          <div class="code-block-wrap">
+            <div class="code-block-head">
+              <span class="code-block-title">2. 将本机凭据绑定到当前实例 <span class="mono">{{.Runtime.BaseURL}}</span>（无回显读取 Token，安全写入 0600 配置）</span>
+              <button type="button" class="btn btn-secondary btn-xs" data-copy-target="cmd-bind">{{template "ico-copy"}}<span data-copy-label>复制命令</span></button>
+            </div>
+            <pre id="cmd-bind" class="code-pre"><code>{{.BindCmd}}</code></pre>
+          </div>
+
+          <div class="code-block-wrap">
+            <div class="code-block-head">
+              <span class="code-block-title">3. 验证本机工具链与当前服务器连通性</span>
+              <button type="button" class="btn btn-secondary btn-xs" data-copy-target="cmd-verify">{{template "ico-copy"}}<span data-copy-label>复制命令</span></button>
+            </div>
+            <pre id="cmd-verify" class="code-pre"><code>{{.VerifyCmd}}</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Embedded Skills Catalog -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">{{template "ico-file-text"}}<span>内置 Agent Skills 目录</span> <span class="badge">{{len .Skills}}</span></h2>
+        <span class="panel-sub">与当前运行版本同步内嵌，支持单项下载、一键复制或展开预览原文</span>
+      </div>
+      <div class="panel-body">
+        <div class="skill-list">
+          {{range .Skills}}
+          <article class="skill-card">
+            <div class="skill-card-head">
+              <div>
+                <div class="skill-title-row">
+                  <span class="badge badge-solid">{{.Slug}}</span>
+                  <h3 class="skill-card-title">{{.Title}}</h3>
+                </div>
+                <p class="skill-card-desc">{{.Summary}}</p>
+              </div>
+              <div class="row-actions">
+                <button type="button" class="btn btn-secondary btn-sm" data-copy-target="skill-raw-{{.Slug}}">{{template "ico-copy"}}<span data-copy-label>复制 SKILL.md</span></button>
+                <a href="/admin/skills/{{.Slug}}/download" class="btn btn-primary btn-sm">{{template "ico-download"}}<span>下载 SKILL.md</span></a>
+              </div>
+            </div>
+
+            <div class="skill-meta-grid">
+              <div class="meta-item">
+                <div class="meta-label">覆盖场景</div>
+                <div class="meta-val" style="font-size: 12.5px;">{{.Scope}}</div>
+              </div>
+              <div class="meta-item">
+                <div class="meta-label">所需凭据 / 权限</div>
+                <div class="meta-val" style="font-size: 12.5px;">{{.RequiredKey}}</div>
+              </div>
+              <div class="meta-item">
+                <div class="meta-label">推荐本机安装路径</div>
+                <div class="meta-val mono">{{.InstallPath}}</div>
+              </div>
+            </div>
+
+            <details class="skill-preview">
+              <summary>
+                <span class="summary-label">{{template "ico-file-text"}}<span>展开预览 <code>{{.FilePath}}</code> 原文</span></span>
+                {{template "ico-chevron"}}
+              </summary>
+              <pre id="skill-raw-{{.Slug}}" class="code-pre code-pre-tall"><code>{{.Content}}</code></pre>
+            </details>
+          </article>
+          {{end}}
+        </div>
+      </div>
+    </section>
+
+    <div class="footer">{{template "brand-plane-glyph"}}<span>Droplane Console · {{.Runtime.Version}}{{if and .Runtime.Commit (ne .Runtime.Commit .Runtime.Version)}} ({{shortSHA .Runtime.Commit}}){{end}}</span></div>
+  </div>
+
+  <script>
+    (function() {
+      function copyText(text, btn) {
+        if (!text) return;
+        function done() {
+          var target = btn.querySelector("[data-copy-label]") || btn;
+          var orig = target.textContent;
+          target.textContent = "已复制";
+          setTimeout(function() { target.textContent = orig; }, 1800);
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(done);
+          return;
+        }
+        var ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand("copy"); done(); } catch (e) {}
+        document.body.removeChild(ta);
+      }
+
+      var buttons = Array.prototype.slice.call(document.querySelectorAll("[data-copy-target]"));
+      buttons.forEach(function(btn) {
+        btn.addEventListener("click", function() {
+          var id = btn.getAttribute("data-copy-target");
+          var el = id ? document.getElementById(id) : null;
+          if (el) copyText(el.textContent, btn);
+        });
+      });
+    })();
+  </script>
+</body>
+</html>
