@@ -99,11 +99,11 @@
 
           <div class="variant-hint" data-role="hint">
             {{if .IsAdHoc}}
-              适用所有现代 iPhone / iPad（含 iOS 16–27，需设备 UDID 在签名列表并开启开发者模式）。
+              设备 UDID 须在此版本的描述文件中，请按系统提示开启开发者模式。
             {{else if .IsTF}}
-              适用任意 iPhone / iPad（免登记 UDID，通过 Apple TestFlight 安装）。
+              通过 Apple TestFlight 安装，无需登记 UDID。请确认设备符合测试条件。
             {{else if .IsTroll}}
-              仅限已安装 TrollStore 的 iOS 14.0–17.0 设备（需开启 URL Scheme Enabled）；iOS 17.1+ / 18+ / 26+ / 27+ 不支持巨魔。
+              仅限已安装 TrollStore 的 iOS 14.0–16.6.1、16.7 RC（20H18）或 17.0 设备（需开启 URL Scheme Enabled）。
             {{else if .IsAndroid}}
               适用所有 Android 手机与平板，下载 APK 直接安装。
             {{else if .IsWeb}}
@@ -168,9 +168,9 @@
       <details>
         <summary><span class="summary-label">{{template "ico-info"}}<span>各系统安装说明与排查</span></span>{{template "ico-chevron"}}</summary>
         <ol>
-          <li><strong>iPhone / iPad（iOS 17.1+ / 18+ / 26+ / 27+）</strong>：优先选 <strong>iOS Ad-Hoc OTA</strong> 或 <strong>TestFlight</strong>；不要点 TrollStore（高版本 iOS 不支持巨魔，点后会跳进系统「放大器」App）。</li>
+          <li><strong>iPhone / iPad</strong>：优先选 <strong>iOS Ad-Hoc OTA</strong> 或 <strong>TestFlight</strong>。未安装 TrollStore 时，点击相应按钮可能会打开系统「放大器」。</li>
           <li><strong>iOS Ad-Hoc 首次安装</strong>：需使用 Safari 打开，并在 <strong>设置 → 隐私与安全性 → 开发者模式</strong> 中开启一次开发者模式。</li>
-          <li><strong>TrollStore（仅 iOS 14.0–17.0）</strong>：需先在 TrollStore → Settings 开启 <strong>URL Scheme Enabled</strong>（必要时 Rebuild Icon Cache），或下载 <code>.tipa</code> 共享导入。</li>
+          <li><strong>TrollStore（仅 iOS 14.0–16.6.1、16.7 RC（20H18）或 17.0）</strong>：需先在 TrollStore → Settings 开启 <strong>URL Scheme Enabled</strong>（必要时 Rebuild Icon Cache），或下载 <code>.tipa</code> 共享导入。</li>
           <li><strong>Android</strong>：请在系统浏览器中打开并允许「安装未知来源应用」。</li>
         </ol>
       </details>
@@ -187,43 +187,7 @@
         if (inapp) inapp.classList.remove("hidden");
       }
 
-      var isAndroid = /Android/i.test(ua);
-      var isIPad = /iPad/i.test(ua) || (/Macintosh/i.test(ua) && (navigator.maxTouchPoints || 0) > 1);
-      var isIOS = /iPhone|iPad|iPod/i.test(ua) || isIPad;
-
-      function detectIOSVersion(u) {
-        var osM = u.match(/OS (\d+)[_.](\d+)(?:[_.](\d+))?/);
-        var verM = u.match(/Version\/(\d+)\.(\d+)(?:\.(\d+))?/);
-        var osMaj = osM ? parseInt(osM[1], 10) : 0;
-        var osMin = osM ? parseInt(osM[2], 10) : 0;
-        var osPat = (osM && osM[3]) ? parseInt(osM[3], 10) : 0;
-        var vMaj = verM ? parseInt(verM[1], 10) : 0;
-        var vMin = verM ? parseInt(verM[2], 10) : 0;
-        var vPat = (verM && verM[3]) ? parseInt(verM[3], 10) : 0;
-        var frozenOS = (osMaj === 18 && osMin >= 6);
-
-        // Apple freezes "CPU iPhone OS 18_6/18_7" on iOS 26/27+; Safari's Version/X.Y carries the real release.
-        if (vMaj >= 19 && (frozenOS || osMaj === 0)) {
-          return { major: vMaj, minor: vMin, patch: vPat, label: vMaj + "." + vMin + (vPat > 0 ? "." + vPat : ""), frozen: false };
-        }
-        if (frozenOS && vMaj === 0) {
-          // Non-Safari / WebView on iOS 18.6+/26/27 omits Version/ and only exposes frozen OS 18_6/18_7.
-          return { major: 18, minor: osMin, patch: osPat, label: "18+", frozen: true };
-        }
-        if (osMaj > 0) {
-          return { major: osMaj, minor: osMin, patch: osPat, label: osMaj + "." + osMin + (osPat > 0 ? "." + osPat : ""), frozen: false };
-        }
-        if (vMaj > 0) {
-          return { major: vMaj, minor: vMin, patch: vPat, label: vMaj + "." + vMin + (vPat > 0 ? "." + vPat : ""), frozen: false };
-        }
-        return { major: 0, minor: 0, patch: 0, label: "", frozen: false };
-      }
-
-      var iosVer = isIOS ? detectIOSVersion(ua) : { major: 0, minor: 0, patch: 0, label: "", frozen: false };
-      var iosFamily = isIPad ? "iPadOS" : "iOS";
-      var iosDisplay = iosVer.label ? (iosFamily + " " + iosVer.label) : iosFamily;
-      var trollEligible = isIOS && !iosVer.frozen && iosVer.major >= 14 &&
-        (iosVer.major < 17 || (iosVer.major === 17 && iosVer.minor === 0 && iosVer.patch === 0));
+      {{template "device-routing"}}
 
       var osEl = document.getElementById("os-detected");
       var adviceEl = document.getElementById("os-advice");
@@ -232,14 +196,11 @@
 
       var priority = [];
       if (isIOS) {
-        if (trollEligible) {
-          osEl.textContent = "已识别：" + iosDisplay + "（支持 TrollStore / Ad-Hoc / TestFlight）";
-          priority = ["ios-trollstore", "ios-adhoc", "ios-testflight", "web"];
-        } else {
-          osEl.textContent = "已识别：" + iosDisplay;
-          adviceEl.textContent = "不支持 TrollStore，优先推荐 Ad-Hoc / TestFlight";
-          priority = ["ios-adhoc", "ios-testflight", "web"];
-        }
+        osEl.textContent = "已识别：" + iosDisplay;
+        adviceEl.textContent = "优先推荐 Ad-Hoc / TestFlight";
+        priority = ["ios-adhoc", "ios-testflight"];
+        if (trollEligible) priority.push("ios-trollstore");
+        priority.push("web");
       } else if (isAndroid) {
         osEl.textContent = "已识别：Android 设备";
         adviceEl.textContent = "优先推荐 Android APK / Web 预览";
@@ -276,7 +237,7 @@
           if (kind === "android") {
             markIncompatible(card, "当前为 " + iosFamily + " 设备，Android APK 无法在此设备安装。");
           } else if (kind === "ios-trollstore" && !trollEligible) {
-            markIncompatible(card, "当前设备为 " + iosDisplay + "，不支持 TrollStore（点击会误跳系统「放大器」App），请优先使用 Ad-Hoc OTA 或 TestFlight。");
+            markIncompatible(card, "当前设备为 " + iosDisplay + "，无法确认 TrollStore 兼容性。请核对下方的系统版本说明。");
           }
         } else if (isAndroid) {
           if (kind.indexOf("ios-") === 0) {
@@ -317,7 +278,7 @@
         recLabel.classList.add("hidden");
         recSlot.classList.add("hidden");
         if (isIOS && !trollEligible) {
-          if (warnTextEl) warnTextEl.innerHTML = "当前发布组暂未包含适用于 <strong>" + iosDisplay + "</strong> 的 Ad-Hoc OTA 或 TestFlight 版本（TrollStore 仅支持 iOS 14.0–17.0）。请联系开发者补充 <code>--mode adhoc</code> 或 <code>--mode testflight</code> 发布。";
+          if (warnTextEl) warnTextEl.innerHTML = "当前发布组暂未包含适用于 <strong>" + iosDisplay + "</strong> 的 Ad-Hoc OTA 或 TestFlight 版本（TrollStore 仅支持 iOS 14.0–16.6.1、16.7 RC（20H18）或 17.0）。请联系开发者补充 <code>--mode adhoc</code> 或 <code>--mode testflight</code> 发布。";
           warnEl.classList.remove("hidden");
         } else if (isAndroid) {
           if (warnTextEl) warnTextEl.innerHTML = "当前发布组暂未包含 Android APK 或 Web 预览版本。";

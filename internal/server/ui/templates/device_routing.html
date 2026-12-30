@@ -1,0 +1,24 @@
+{{define "device-routing"}}
+      var isAndroid = /Android/i.test(ua);
+      var isIPad = /iPad/i.test(ua) || (/Macintosh/i.test(ua) && (navigator.maxTouchPoints || 0) > 1);
+      var isIOS = /iPhone|iPad|iPod/i.test(ua) || isIPad;
+      var iosFamily = isIPad ? "iPadOS" : "iOS";
+      var iosDisplay = iosFamily;
+      var trollEligible = false;
+      var os = isIOS && ua.match(/\bOS (\d+)[_.](\d+)(?:[_.](\d+))?/);
+      if (os) {
+        var major = Number(os[1]), minor = Number(os[2]), patch = Number(os[3] || 0);
+        var label = major + "." + minor + (patch ? "." + patch : "");
+        if (major === 18 && minor >= 6) {
+          // Safari may freeze the OS field. A browser version alone cannot establish eligibility.
+          var safari = ua.match(/Version\/(\d+)\.(\d+)/);
+          label = safari && Number(safari[1]) >= 19 ? safari[1] + "." + safari[2] : "18+";
+        }
+        iosDisplay += " " + label;
+        // https://github.com/opa334/TrollStore#supported-versions
+        // 16.7 RC (20H18) is indistinguishable from 16.7 in typical user agents.
+        trollEligible = major === 14 || major === 15 ||
+          (major === 16 && (minor < 6 || (minor === 6 && patch <= 1))) ||
+          (major === 17 && minor === 0 && patch === 0);
+      }
+{{end}}

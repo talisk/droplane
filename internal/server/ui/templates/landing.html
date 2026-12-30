@@ -107,7 +107,7 @@
         <details>
           <summary><span class="summary-label">{{template "ico-info"}}<span>TrollStore 安装说明（如误跳系统「放大器」必读）</span></span>{{template "ico-chevron"}}</summary>
           <ol>
-            <li>仅适用于已安装 <strong>TrollStore</strong> 的设备（iOS 14.0–17.0）；未安装 TrollStore 的 iPhone 点击 <code>apple-magnifier://</code> 会直接打开系统自带的「放大器」App，普通 iPhone 请改用 <strong>iOS Ad-Hoc OTA</strong> 或 <strong>TestFlight</strong> 模式发布。</li>
+            <li>仅适用于已安装 <strong>TrollStore</strong> 的设备（iOS 14.0–16.6.1、16.7 RC（20H18）或 17.0）；未安装 TrollStore 的 iPhone 点击 <code>apple-magnifier://</code> 会直接打开系统自带的「放大器」App，普通 iPhone 请改用 <strong>iOS Ad-Hoc OTA</strong> 或 <strong>TestFlight</strong> 模式发布。</li>
             <li>已在巨魔设备上时，打开 <strong>TrollStore → Settings</strong> 开启 <strong>URL Scheme Enabled</strong>；若开启后仍跳系统放大器，请在 TrollStore / Persistence Helper 中执行一次 <strong>Rebuild Icon Cache</strong>。</li>
             <li>也可直接点击上方备用按钮下载 <code>.tipa</code>，在「文件 / 共享」中选择 TrollStore 导入安装。</li>
           </ol>
@@ -239,46 +239,13 @@
 
       var kind = "{{.Release.Kind}}";
       var groupUrl = "{{.ParentGroupURL}}";
-      var isAndroid = /Android/i.test(ua);
-      var isIPad = /iPad/i.test(ua) || (/Macintosh/i.test(ua) && (navigator.maxTouchPoints || 0) > 1);
-      var isIOS = /iPhone|iPad|iPod/i.test(ua) || isIPad;
-
-      function detectIOSVersion(u) {
-        var osM = u.match(/OS (\d+)[_.](\d+)(?:[_.](\d+))?/);
-        var verM = u.match(/Version\/(\d+)\.(\d+)(?:\.(\d+))?/);
-        var osMaj = osM ? parseInt(osM[1], 10) : 0;
-        var osMin = osM ? parseInt(osM[2], 10) : 0;
-        var osPat = (osM && osM[3]) ? parseInt(osM[3], 10) : 0;
-        var vMaj = verM ? parseInt(verM[1], 10) : 0;
-        var vMin = verM ? parseInt(verM[2], 10) : 0;
-        var vPat = (verM && verM[3]) ? parseInt(verM[3], 10) : 0;
-        var frozenOS = (osMaj === 18 && osMin >= 6);
-        if (vMaj >= 19 && (frozenOS || osMaj === 0)) {
-          return { major: vMaj, minor: vMin, patch: vPat, label: vMaj + "." + vMin + (vPat > 0 ? "." + vPat : ""), frozen: false };
-        }
-        if (frozenOS && vMaj === 0) {
-          return { major: 18, minor: osMin, patch: osPat, label: "18+", frozen: true };
-        }
-        if (osMaj > 0) {
-          return { major: osMaj, minor: osMin, patch: osPat, label: osMaj + "." + osMin + (osPat > 0 ? "." + osPat : ""), frozen: false };
-        }
-        if (vMaj > 0) {
-          return { major: vMaj, minor: vMin, patch: vPat, label: vMaj + "." + vMin + (vPat > 0 ? "." + vPat : ""), frozen: false };
-        }
-        return { major: 0, minor: 0, patch: 0, label: "", frozen: false };
-      }
-
-      var iosVer = isIOS ? detectIOSVersion(ua) : { major: 0, minor: 0, patch: 0, label: "", frozen: false };
-      var iosFamily = isIPad ? "iPadOS" : "iOS";
-      var iosDisplay = iosVer.label ? (iosFamily + " " + iosVer.label) : iosFamily;
-      var trollEligible = isIOS && !iosVer.frozen && iosVer.major >= 14 &&
-        (iosVer.major < 17 || (iosVer.major === 17 && iosVer.minor === 0 && iosVer.patch === 0));
+      {{template "device-routing"}}
       var warn = document.getElementById("os-warn-banner");
       var warnText = document.getElementById("os-warn-text");
       if (warn && warnText) {
         var suffix = groupUrl ? ' <a href="' + groupUrl + '" style="color:inherit;font-weight:600;text-decoration:underline;">点此切换到适配本机的版本 →</a>' : "";
         if (kind === "ios-trollstore" && isIOS && !trollEligible) {
-          warnText.innerHTML = "检测到当前设备为 <strong>" + iosDisplay + "</strong>，不支持 TrollStore（点击上方按钮会误跳系统「放大器」App）；请改用 <strong>iOS Ad-Hoc OTA</strong> 或 <strong>TestFlight</strong> 安装。" + suffix;
+          warnText.innerHTML = "当前设备为 <strong>" + iosDisplay + "</strong>，无法确认 TrollStore 兼容性。请优先使用 <strong>iOS Ad-Hoc OTA</strong> 或 <strong>TestFlight</strong> 安装。" + suffix;
           warn.classList.remove("hidden");
         } else if (kind === "android" && isIOS) {
           warnText.innerHTML = "检测到当前为 <strong>" + iosFamily + " 设备</strong>，Android APK 无法在此设备安装。" + suffix;

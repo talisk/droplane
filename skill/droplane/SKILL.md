@@ -6,13 +6,13 @@ description: Build, package, sign (iOS Ad-Hoc / TestFlight / TrollStore), and pu
 # Droplane Artifact Publisher Skill
 
 Use this skill when the user wants to publish build artifacts from the current project to a self-hosted **Droplane** server for public QA / acceptance:
-- **Multi-OS Unified Release Hub (`bundle` / `/g/<group_token>`)** (**Preferred whenever publishing multiple platforms or multiple iOS install methods!**): Publishes all available build variants (Web + Android + iOS Ad-Hoc + iOS TestFlight + iOS TrollStore) together under **one smart OS-routing landing page & universal QR code** (`/g/<group_token>` & `/qg/<group_token>.png`). Any device (iOS 17.1+/18+/26+/27+, legacy iOS 14–17.0 TrollStore, Android, or Desktop) automatically gets routed to its compatible install method, while also providing direct per-platform links & QR codes!
+- **Multi-OS release hub** (`bundle` / `/g/<group_token>`) groups approved variants behind one QR code. Browser detection is a hint. It cannot determine which apps are installed or confirm every compatible OS build.
 - **Web** static sites / SPAs (Vite, Next.js static export, Nuxt, Vue, React, Flutter Web) → live wildcard-subdomain preview URL + QR code
 - **Android** `.apk` → public acceptance page + QR code direct install
 - **iOS** in any of three modes (and can be published **simultaneously** in one bundle!):
   - `adhoc` (modern iOS 16–27 iPhones with registered UDID): Apple Developer Ad-Hoc OTA (`itms-services://?action=download-manifest&url=...`) → iPhone Camera scans the **iOS Direct-Install QR** and pops up **"Open in iTunes"** for direct one-tap install (skips the landing page).
   - `testflight` (any modern iPhone without registering UDIDs): Exports & uploads via `xcrun altool` (App Store Connect API `.p8` key) and publishes a unified TestFlight card + direct QR code.
-  - `trollstore` (iOS 14.0–17.0 devices with TrollStore installed & "URL Scheme Enabled" ON): Strips `embedded.mobileprovision`, preserves entitlements, ad-hoc pseudo-signs `.tipa`, and serves `apple-magnifier://install?url=...`. On iOS 17.1+ / 18+ / 26+ / 27+ devices without TrollStore, the OS-routing hub automatically hides/warns on TrollStore and recommends Ad-Hoc / TestFlight / Web instead.
+  - `trollstore` is optional. Use only when requested and permitted by the server and team. [Supported versions](https://github.com/opa334/TrollStore#supported-versions) include iOS 14.0–16.6.1, 16.7 RC (20H18 only) and 17.0. Confirm the target device already has TrollStore. A browser cannot distinguish the supported 16.7 RC from other 16.7 builds.
 
 ## Security & Secret Rules
 
@@ -91,8 +91,8 @@ Check `.droplane.yaml` if present, then locate or build the artifact:
   - Build commands: `./gradlew assembleRelease` (or `assembleDebug`), `flutter build apk --release`
   - Common output paths: `app/build/outputs/apk/`, `build/app/outputs/flutter-apk/`
 - **iOS & Multi-Platform Strategy**:
-  - **Whenever multiple platforms OR multiple iOS install methods are available** (e.g. Web + Android + iOS Ad-Hoc + iOS TrollStore + TestFlight), **publish ALL compatible variants together as a single Multi-OS Bundle** (`droplane publish bundle ...`, or upload each with `silent=true` and aggregate with `POST /api/v1/groups`)! That way **any device** scanning the universal QR (`/g/<group_token>`) automatically detects its OS & iOS version and presents the working installation button immediately.
-  - When publishing iOS builds: if Ad-Hoc signing credentials/profile are available on macOS AND TrollStore is also useful for legacy iOS 14–17.0 devices, publish **both** `--ios-adhoc` and `--ios-trollstore` (plus `--ios-testflight-url` if configured) into one bundle! If only one iOS mode can be built or the user hasn't specified, use **`ask_question` / `AskUserQuestion`** to confirm which variants to include (recommending `Ad-Hoc OTA` / `TestFlight` for modern iOS 17.1+ / 18+ / 26+ / 27+ devices, and optional `TrollStore` for iOS 14.0–17.0).
+  - Combine the requested variants in a single `droplane publish bundle` when possible. For manual uploads use `silent=true` and create a group via `POST /api/v1/groups`.
+  - Prefer Ad-Hoc or TestFlight for iOS. Keep signing credentials on a controlled build machine. Use a dedicated project-scoped sign token for explicitly requested remote signing. Check `droplane doctor` first. If `GET /api/v1/auth/whoami` reports `allow_trollstore=false`, do not submit TrollStore variants. Confirm the intended channels before starting a multi-platform upload.
 
 ### 4A. Publish with `droplane` CLI (Preferred)
 
@@ -107,7 +107,6 @@ droplane publish bundle --app <slug> --version 1.0.0 --ttl 7d --notes "<summary>
   --web ./dist \
   --android ./path/to/app-release.apk \
   --ios-adhoc ./build/App.xcarchive \
-  --ios-trollstore ./build/App.xcarchive \
   --ios-testflight-url https://testflight.apple.com/join/<code> --skip-asc-upload \
   --qr-out "${QR_DIR}/qr-hub.png" \
   --qr-ios-out "${QR_DIR}/qr-ios-install.png" \
@@ -188,7 +187,7 @@ curl -fsS --proto '=https,http' -K "${TMP_DIR}/curl-auth.cfg" -X POST "${DROPLAN
   -F "branch=${BRANCH}" -F "commit_sha=${SHA}" -F "notes=<summary>" \
   -F "file=@./path/to/App.ipa"
 
-# 4) iOS TrollStore (.tipa — iOS 14.0–17.0 TrollStore devices ONLY)
+# 4) Optional TrollStore .tipa, only if requested and permitted
 curl -fsS --proto '=https,http' -K "${TMP_DIR}/curl-auth.cfg" -X POST "${DROPLANE_SERVER}/api/v1/releases" \
   -F "kind=ios-trollstore" -F "app=<slug>" -F "ttl=7d" \
   -F "branch=${BRANCH}" -F "commit_sha=${SHA}" -F "notes=<summary>" \
@@ -210,7 +209,7 @@ curl -fsS --proto '=https,http' -K "${TMP_DIR}/curl-auth.cfg" -X POST "${DROPLAN
 
 Parse the JSON response and report clearly:
 1. **Multi-OS Smart-Routing Hub (when a bundle/group was created — show FIRST!)**:
-   - **Unified Routing URL**: `urls.group_url` (`.../g/<group_token>`) — any device (iOS 17.1+/27+, legacy iOS 14–17.0 TrollStore, Android, Desktop) automatically gets routed to its compatible install button.
+   - **Unified Routing URL**: `urls.group_url` (`.../g/<group_token>`). State which approved variants were actually published.
    - **Universal Hub QR**: `urls.qr_png_url` (`.../qg/<group_token>.png`, or embed a QR PNG created inside a task-private `mktemp -d` directory and cleaned up after display).
 2. **iOS Direct-Install QR Code (for all iOS releases)**:
    - Remote PNG URL: `urls.qr_install_png_url` (`.../q/<token>.png?target=install`)
@@ -218,12 +217,12 @@ Parse the JSON response and report clearly:
    - Encodes `urls.install_url`:
      - `ios-adhoc`: `itms-services://?action=download-manifest&url=...` — iPhone native Camera scans it and shows **"Open in iTunes"** for direct one-tap OTA installation (skips the landing page).
      - `ios-testflight`: `https://testflight.apple.com/join/...` — opens TestFlight directly.
-     - `ios-trollstore`: `apple-magnifier://install?url=...` — opens TrollStore directly ONLY on iOS 14.0–17.0 devices with TrollStore installed and **URL Scheme Enabled**.
+     - `ios-trollstore`: `apple-magnifier://install?url=...` requires a compatible device with TrollStore installed and **URL Scheme Enabled**.
 3. **Per-Platform Direct URLs & QR Codes**: list every published variant's `urls.landing_url`, `urls.qr_png_url`, `urls.qr_install_png_url` (and `urls.web_preview_url` for Web).
 4. **Artifact Metadata**: platform modes included, version/build, bundle ID / package, file size, SHA-256 prefix, and expiration time (`expires_at`).
 5. **Platform-specific tip**:
    - *Modern iOS (17.1+ / 18+ / 26+ / 27+)*: Scan the **Universal Hub QR** or **iOS Ad-Hoc Direct-Install QR** (`itms-services://`) with iPhone Camera; iOS 16+ requires Developer Mode enabled once; device UDID must be in the Ad-Hoc profile (`meta.provisioned_device_count` devices included), or use TestFlight.
-   - *Legacy iOS TrollStore (14.0–17.0 ONLY)*: Requires **TrollStore → Settings → URL Scheme Enabled** ON (run **Rebuild Icon Cache** if it opens stock Magnifier); otherwise download `.tipa` via the landing page and share to TrollStore.
+   - *TrollStore*: Verify device support as described above before suggesting this route.
    - *Android*: Open in system browser and allow installing unknown apps.
 
 ### 6. Companion Skills (Cleanup, Maintenance & Server Deployment)
