@@ -855,10 +855,20 @@ LIMIT 100
 	return out, rows.Err()
 }
 
-// DeleteAdminSession revokes a single session by token hash.
+// DeleteAdminSession revokes a single session or returns ErrNotFound.
 func (s *Store) DeleteAdminSession(ctx context.Context, tokenHash string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM admin_sessions WHERE token_hash = ?`, tokenHash)
-	return err
+	res, err := s.db.ExecContext(ctx, `DELETE FROM admin_sessions WHERE token_hash = ?`, tokenHash)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // DeleteOtherAdminSessions revokes every session except keepTokenHash.
@@ -893,13 +903,26 @@ func (s *Store) DeleteNonOIDCAdminSessions(ctx context.Context) (int64, error) {
 
 // PurgeExpiredAdminSessions cleans expired session rows and expired/consumed 2FA challenges from SQLite.
 func (s *Store) PurgeExpiredAdminSessions(ctx context.Context, now time.Time) (int64, error) {
-	ts := now.UTC().Unix()
-	res, err := s.db.ExecContext(ctx, `DELETE FROM admin_sessions WHERE expires_at <= ?`, ts)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM admin_2fa_challenges WHERE expires_at <= ? OR consumed_at IS NOT NULL`, ts)
-	n, _ := res.RowsAffected()
+	defer tx.Rollback()
+	ts := now.UTC().Unix()
+	res, err := tx.ExecContext(ctx, `DELETE FROM admin_sessions WHERE expires_at <= ?`, ts)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM admin_2fa_challenges WHERE expires_at <= ? OR consumed_at IS NOT NULL`, ts); err != nil {
+		return 0, fmt.Errorf("purge 2fa challenges: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
 	return n, nil
 }
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -17,7 +18,7 @@ import (
 	"github.com/talisk/droplane/internal/model"
 )
 
-// ErrNotFound is returned when a release token does not exist.
+// ErrNotFound is returned when a requested record does not exist.
 var ErrNotFound = errors.New("release not found")
 
 // Stats summarizes storage, app, group, and release counts.
@@ -57,7 +58,8 @@ type ListFilter struct {
 
 // Store wraps SQLite persistence for Droplane.
 type Store struct {
-	db *sql.DB
+	db      *sql.DB // single writer, auth and maintenance operations
+	readers *sql.DB // short release and group lookups on independent WAL snapshots
 }
 
 // Open initializes the SQLite database at dbPath with WAL mode and schema migrations.
@@ -71,7 +73,12 @@ func Open(dbPath string) (*Store, error) {
 	if f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600); err == nil {
 		_ = f.Close()
 	}
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", dbPath)
+	path, err := filepath.Abs(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve database path: %w", err)
+	}
+	file := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
+	dsn := file.String() + "?_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
@@ -84,6 +91,12 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	// WAL mode persists in the file. Do not change an unsupported database's
+	// journal mode before its schema version has been checked.
+	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("enable SQLite WAL: %w", err)
+	}
 	// Restrict SQLite database and sidecar files to owner-only permissions.
 	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
 		if err := os.Chmod(p, 0o600); err != nil && !os.IsNotExist(err) {
@@ -91,164 +104,28 @@ func Open(dbPath string) (*Store, error) {
 			return nil, fmt.Errorf("chmod %s: %w", filepath.Base(p), err)
 		}
 	}
+	// Serve preview assets and landing pages without waiting for the writer.
+	// Keep the pool small on low-memory hosts. Never route credential checks
+	// or read-modify-write transactions through these connections.
+	readers, err := sql.Open("sqlite", dsn+"&mode=ro&_pragma=query_only(ON)")
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("open SQLite readers: %w", err)
+	}
+	readers.SetMaxOpenConns(2)
+	readers.SetMaxIdleConns(2)
+	if err := readers.Ping(); err != nil {
+		_ = readers.Close()
+		_ = db.Close()
+		return nil, fmt.Errorf("initialize SQLite readers: %w", err)
+	}
+	s.readers = readers
 	return s, nil
 }
 
-// Close closes the underlying database handle.
+// Close releases the read pool before closing the WAL writer.
 func (s *Store) Close() error {
-	return s.db.Close()
-}
-
-func (s *Store) migrate() error {
-	const schema = `
-CREATE TABLE IF NOT EXISTS releases (
-	token TEXT PRIMARY KEY,
-	owner_id TEXT NOT NULL DEFAULT '',
-	app_slug TEXT NOT NULL,
-	app_name TEXT NOT NULL,
-	kind TEXT NOT NULL,
-	version TEXT NOT NULL DEFAULT '',
-	build_number TEXT NOT NULL DEFAULT '',
-	bundle_id TEXT NOT NULL DEFAULT '',
-	channel TEXT NOT NULL DEFAULT '',
-	notes TEXT NOT NULL DEFAULT '',
-	commit_sha TEXT NOT NULL DEFAULT '',
-	branch TEXT NOT NULL DEFAULT '',
-	file_name TEXT NOT NULL DEFAULT '',
-	file_size INTEGER NOT NULL DEFAULT 0,
-	sha256 TEXT NOT NULL DEFAULT '',
-	has_icon INTEGER NOT NULL DEFAULT 0,
-	external_url TEXT NOT NULL DEFAULT '',
-	meta_json TEXT NOT NULL DEFAULT '{}',
-	download_count INTEGER NOT NULL DEFAULT 0,
-	created_at INTEGER NOT NULL,
-	expires_at INTEGER,
-	revoked_at INTEGER
-);
-CREATE INDEX IF NOT EXISTS idx_releases_app_created ON releases(app_slug, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_releases_created ON releases(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_releases_expires ON releases(expires_at);
-CREATE TABLE IF NOT EXISTS release_groups (
-	token TEXT PRIMARY KEY,
-	owner_id TEXT NOT NULL DEFAULT '',
-	app_slug TEXT NOT NULL,
-	app_name TEXT NOT NULL,
-	version TEXT NOT NULL DEFAULT '',
-	notes TEXT NOT NULL DEFAULT '',
-	release_tokens_json TEXT NOT NULL DEFAULT '[]',
-	created_at INTEGER NOT NULL,
-	expires_at INTEGER,
-	revoked_at INTEGER
-);
-CREATE INDEX IF NOT EXISTS idx_groups_app_created ON release_groups(app_slug, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_groups_created ON release_groups(created_at DESC);
-CREATE TABLE IF NOT EXISTS admin_accounts (
-	id INTEGER PRIMARY KEY CHECK (id = 1),
-	username TEXT NOT NULL,
-	password_hash TEXT NOT NULL,
-	totp_secret TEXT NOT NULL DEFAULT '',
-	totp_enabled INTEGER NOT NULL DEFAULT 0,
-	last_totp_step INTEGER NOT NULL DEFAULT 0,
-	recovery_hashes_json TEXT NOT NULL DEFAULT '[]',
-	credential_version INTEGER NOT NULL DEFAULT 1,
-	created_at INTEGER NOT NULL,
-	updated_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS admin_settings (
-	key TEXT PRIMARY KEY,
-	value TEXT NOT NULL,
-	updated_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS admin_sessions (
-	token_hash TEXT PRIMARY KEY,
-	csrf_token TEXT NOT NULL,
-	subject TEXT NOT NULL,
-	display_name TEXT NOT NULL,
-	auth_method TEXT NOT NULL,
-	credential_version INTEGER NOT NULL DEFAULT 0,
-	policy_hash TEXT NOT NULL DEFAULT '',
-	user_agent TEXT NOT NULL DEFAULT '',
-	remote_ip TEXT NOT NULL DEFAULT '',
-	created_at INTEGER NOT NULL,
-	last_seen_at INTEGER NOT NULL,
-	expires_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_admin_sessions_expires ON admin_sessions(expires_at);
-CREATE TABLE IF NOT EXISTS admin_2fa_challenges (
-	challenge_id TEXT PRIMARY KEY,
-	username TEXT NOT NULL,
-	credential_version INTEGER NOT NULL,
-	failed_attempts INTEGER NOT NULL DEFAULT 0,
-	expires_at INTEGER NOT NULL,
-	consumed_at INTEGER
-);
-CREATE INDEX IF NOT EXISTS idx_admin_2fa_challenges_expires ON admin_2fa_challenges(expires_at);
-`
-	if _, err := s.db.Exec(schema); err != nil {
-		return fmt.Errorf("migrate schema: %w", err)
-	}
-	// Backfill new columns on existing databases safely.
-	migrations := []struct {
-		table string
-		col   string
-		ddl   string
-	}{
-		{"releases", "owner_id", "ALTER TABLE releases ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''"},
-		{"release_groups", "owner_id", "ALTER TABLE release_groups ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''"},
-		{"admin_accounts", "credential_version", "ALTER TABLE admin_accounts ADD COLUMN credential_version INTEGER NOT NULL DEFAULT 1"},
-		{"admin_sessions", "credential_version", "ALTER TABLE admin_sessions ADD COLUMN credential_version INTEGER NOT NULL DEFAULT 0"},
-		{"admin_sessions", "policy_hash", "ALTER TABLE admin_sessions ADD COLUMN policy_hash TEXT NOT NULL DEFAULT ''"},
-		{"admin_2fa_challenges", "failed_attempts", "ALTER TABLE admin_2fa_challenges ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0"},
-	}
-	for _, m := range migrations {
-		has, err := s.hasColumn(m.table, m.col)
-		if err != nil {
-			return fmt.Errorf("check column %s.%s: %w", m.table, m.col, err)
-		}
-		if !has {
-			if _, err := s.db.Exec(m.ddl); err != nil {
-				return fmt.Errorf("migrate %s.%s: %w", m.table, m.col, err)
-			}
-			// When migrating legacy databases that predate credential_version on admin_sessions,
-			// backfill existing password-family sessions to the current account credential_version
-			// so read validation and transactional write validation stay strictly consistent.
-			if m.table == "admin_sessions" && m.col == "credential_version" {
-				if _, err := s.db.Exec(`
-UPDATE admin_sessions
-SET credential_version = COALESCE((SELECT credential_version FROM admin_accounts WHERE id = 1), 1)
-WHERE auth_method LIKE 'password%' AND credential_version = 0
-`); err != nil {
-					return fmt.Errorf("backfill admin_sessions.credential_version: %w", err)
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func (s *Store) hasColumn(table, column string) (bool, error) {
-	rows, err := s.db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
-	if err != nil {
-		return false, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var (
-			cid       int
-			name      string
-			colType   string
-			notNull   int
-			dfltValue sql.NullString
-			pk        int
-		)
-		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
-			return false, err
-		}
-		if name == column {
-			return true, nil
-		}
-	}
-	return false, rows.Err()
+	return errors.Join(s.readers.Close(), s.db.Close())
 }
 
 // Create inserts a new release record.
@@ -298,7 +175,7 @@ SELECT token, owner_id, app_slug, app_name, kind, version, build_number, bundle_
 FROM releases
 WHERE token = ?
 `
-	row := s.db.QueryRowContext(ctx, q, token)
+	row := s.readers.QueryRowContext(ctx, q, token)
 	r, err := scanRelease(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -417,7 +294,40 @@ func (s *Store) Delete(ctx context.Context, token string) error {
 	return nil
 }
 
-// ListExpiredTokens returns tokens whose expires_at <= now or revoked_at is set and still have stored files.
+// ExistingReleaseTokens returns the subset of tokens that have a database row,
+// including revoked and expired releases still awaiting cleanup. A failed lookup
+// never returns a partial set that GC could mistake for a list of orphans.
+func (s *Store) ExistingReleaseTokens(ctx context.Context, tokens []string) (map[string]struct{}, error) {
+	const batchSize = 500
+	found := make(map[string]struct{}, len(tokens))
+	for len(tokens) != 0 {
+		n := min(batchSize, len(tokens))
+		args := make([]any, n)
+		for i, token := range tokens[:n] {
+			args[i] = token
+		}
+		query := "SELECT token FROM releases WHERE token IN (?" + strings.Repeat(",?", n-1) + ")"
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var token string
+			if err := rows.Scan(&token); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			found[token] = struct{}{}
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		tokens = tokens[n:]
+	}
+	return found, nil
+}
+
+// ListPurgeCandidates returns expired or revoked release tokens.
 func (s *Store) ListPurgeCandidates(ctx context.Context, now time.Time) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT token FROM releases WHERE (expires_at IS NOT NULL AND expires_at <= ?) OR revoked_at IS NOT NULL`,
@@ -773,7 +683,7 @@ SELECT token, owner_id, app_slug, app_name, version, notes, release_tokens_json,
 FROM release_groups
 WHERE token = ?
 `
-	g, err := scanGroup(s.db.QueryRowContext(ctx, q, token))
+	g, err := scanGroup(s.readers.QueryRowContext(ctx, q, token))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -842,29 +752,18 @@ WHERE 1=1
 // FindGroupByReleaseToken locates the newest active group containing releaseToken.
 func (s *Store) FindGroupByReleaseToken(ctx context.Context, releaseToken string, now time.Time) (*model.ReleaseGroup, error) {
 	const q = `
-SELECT token, owner_id, app_slug, app_name, version, notes, release_tokens_json, created_at, expires_at, revoked_at
-FROM release_groups
-WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) AND release_tokens_json LIKE ?
-ORDER BY created_at DESC, rowid DESC
-LIMIT 10
+SELECT g.token, g.owner_id, g.app_slug, g.app_name, g.version, g.notes, g.release_tokens_json, g.created_at, g.expires_at, g.revoked_at
+FROM release_group_members AS m
+JOIN release_groups AS g ON g.token = m.group_token
+WHERE m.release_token = ? AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > ?)
+ORDER BY g.created_at DESC, g.rowid DESC
+LIMIT 1
 `
-	rows, err := s.db.QueryContext(ctx, q, now.UTC().Unix(), `%"`+releaseToken+`"%`)
-	if err != nil {
-		return nil, err
+	g, err := scanGroup(s.readers.QueryRowContext(ctx, q, releaseToken, now.UTC().Unix()))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
 	}
-	defer rows.Close()
-	for rows.Next() {
-		g, err := scanGroup(rows)
-		if err != nil {
-			return nil, err
-		}
-		for _, tok := range g.ReleaseTokens {
-			if tok == releaseToken {
-				return g, nil
-			}
-		}
-	}
-	return nil, ErrNotFound
+	return g, err
 }
 
 // RevokeGroup marks a release group as revoked.
@@ -910,7 +809,9 @@ func scanGroup(s scanner) (*model.ReleaseGroup, error) {
 		g.RevokedAt = &t
 	}
 	if tokensJSON != "" {
-		_ = json.Unmarshal([]byte(tokensJSON), &g.ReleaseTokens)
+		if err := json.Unmarshal([]byte(tokensJSON), &g.ReleaseTokens); err != nil {
+			return nil, fmt.Errorf("decode release group members: %w", err)
+		}
 	}
 	return &g, nil
 }
