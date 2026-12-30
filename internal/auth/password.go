@@ -97,7 +97,7 @@ func IsValidPasswordHash(encoded string) bool {
 	return err == nil && len(want) >= 16
 }
 
-// GenerateRecoveryCodes generates count high-entropy XXXX-XXXX one-time recovery codes
+// GenerateRecoveryCodes generates count 80-bit XXXX-XXXX-XXXX-XXXX one-time recovery codes
 // and returns both the plaintext codes (shown once) and salted SHA-256 hashes for storage.
 func GenerateRecoveryCodes(count int) (plain []string, hashes []string, err error) {
 	if count <= 0 {
@@ -105,16 +105,16 @@ func GenerateRecoveryCodes(count int) (plain []string, hashes []string, err erro
 	}
 	plain = make([]string, 0, count)
 	hashes = make([]string, 0, count)
-	buf := make([]byte, 8)
+	buf := make([]byte, 16)
 	for i := 0; i < count; i++ {
 		if _, err := rand.Read(buf); err != nil {
 			return nil, nil, err
 		}
-		chars := make([]byte, 8)
+		chars := make([]byte, len(buf))
 		for j, b := range buf {
 			chars[j] = recoveryAlphabet[int(b)%len(recoveryAlphabet)]
 		}
-		code := string(chars[:4]) + "-" + string(chars[4:])
+		code := normalizeRecoveryCode(string(chars))
 		salt := make([]byte, 12)
 		if _, err := rand.Read(salt); err != nil {
 			return nil, nil, err
@@ -165,10 +165,14 @@ func normalizeRecoveryCode(raw string) string {
 		}
 	}
 	s := b.String()
-	if len(s) != 8 {
+	switch len(s) {
+	case 8: // Codes issued before the format change remain valid until used or rotated.
+		return s[:4] + "-" + s[4:]
+	case 16:
+		return s[:4] + "-" + s[4:8] + "-" + s[8:12] + "-" + s[12:]
+	default:
 		return ""
 	}
-	return s[:4] + "-" + s[4:]
 }
 
 func hashRecoveryCode(normCode string, salt []byte) string {
@@ -207,4 +211,20 @@ func NormalizeUsername(raw string) (string, error) {
 		}
 	}
 	return u, nil
+}
+
+// IsSecretPlaceholder rejects sample credentials and unexpanded template variables.
+func IsSecretPlaceholder(raw string) bool {
+	lower := strings.ToLower(raw)
+	for _, bad := range []string{
+		"replace_with", "replace-with", "changeme", "change_me", "change-me",
+		"your-token", "your_token", "placeholder", "insert_", "secret_here",
+		"todo_replace", "<", ">", "random-48-hex-chars", "random_48_hex_chars",
+		"your-secret", "your_secret", "replace_me", "replace-me", "put-your-", "${", "$(",
+	} {
+		if strings.Contains(lower, bad) {
+			return true
+		}
+	}
+	return false
 }

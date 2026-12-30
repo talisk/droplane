@@ -882,17 +882,20 @@ func parseECPublicJWK(k jwkKey, alg string) (*ecdsa.PublicKey, int, error) {
 		return nil, 0, fmt.Errorf("curve %q does not match %s", k.Crv, alg)
 	}
 	xBytes, err := base64.RawURLEncoding.DecodeString(k.X)
-	if err != nil || len(xBytes) == 0 {
+	if err != nil || len(xBytes) != keySize {
 		return nil, 0, fmt.Errorf("invalid ec x")
 	}
 	yBytes, err := base64.RawURLEncoding.DecodeString(k.Y)
-	if err != nil || len(yBytes) == 0 {
+	if err != nil || len(yBytes) != keySize {
 		return nil, 0, fmt.Errorf("invalid ec y")
 	}
-	x := new(big.Int).SetBytes(xBytes)
-	y := new(big.Int).SetBytes(yBytes)
-	if !curve.IsOnCurve(x, y) {
-		return nil, 0, fmt.Errorf("ec point not on curve")
+	point := make([]byte, 1+2*keySize)
+	point[0] = 4 // SEC 1 uncompressed, with fixed-width JWK coordinates.
+	copy(point[1:], xBytes)
+	copy(point[1+keySize:], yBytes)
+	key, err := ecdsa.ParseUncompressedPublicKey(curve, point)
+	if err != nil {
+		return nil, 0, fmt.Errorf("invalid EC public key: %w", err)
 	}
-	return &ecdsa.PublicKey{Curve: curve, X: x, Y: y}, keySize, nil
+	return key, keySize, nil
 }

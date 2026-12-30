@@ -131,6 +131,11 @@ func TestOIDCClient_RS256_ES256_PKCE_UserInfo_AndAllowlist(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	encodedEC, err := ecKey.PublicKey.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	var (
 		srv          *httptest.Server
 		activeAlg    = "RS256"
@@ -175,11 +180,7 @@ func TestOIDCClient_RS256_ES256_PKCE_UserInfo_AndAllowlist(t *testing.T) {
 			})
 		case "/application/o/droplane/jwks/":
 			eBuf := big.NewInt(int64(rsaKey.PublicKey.E)).Bytes()
-			xPad := make([]byte, 32)
-			yPad := make([]byte, 32)
-			xb, yb := ecKey.PublicKey.X.Bytes(), ecKey.PublicKey.Y.Bytes()
-			copy(xPad[32-len(xb):], xb)
-			copy(yPad[32-len(yb):], yb)
+			xPad, yPad := encodedEC[1:33], encodedEC[33:]
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"keys": []map[string]any{
 					{

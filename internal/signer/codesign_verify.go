@@ -481,7 +481,7 @@ func verifyMachOSliceCodeSignature(
 	if entBlob == nil {
 		return fmt.Errorf("missing signed CSSLOT_ENTITLEMENTS blob")
 	}
-	if sigBlob == nil || len(sigBlob) <= 8 {
+	if len(sigBlob) <= 8 {
 		return fmt.Errorf("missing or empty CMS signature slot (ad-hoc unsigned binary)")
 	}
 

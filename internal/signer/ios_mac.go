@@ -87,7 +87,7 @@ func PrepareAdHocIPA(ctx context.Context, inputPath string, opts IOSOptions) (*P
 	}
 
 	if runtime.GOOS != "darwin" {
-		return nil, fmt.Errorf("local iOS Ad-Hoc signing requires macOS (or pass --resign-remote to sign on Linux server with zsign)")
+		return nil, fmt.Errorf("local iOS Ad-Hoc signing requires macOS. Server-side signing with --resign-remote requires an exported .ipa file")
 	}
 
 	workDir, err := os.MkdirTemp("", "droplane-adhoc-*")
