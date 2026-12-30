@@ -23,8 +23,9 @@ check_env() {
   permissions="$(stat -Lc '%a %U:%G' "$file" 2>/dev/null || stat -Lf '%Lp %Su:%Sg' "$file")"
   awk -v perms="$permissions" '
     function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
-    function yes(s) { return tolower(s) ~ /^(1|true|yes|on)$/ }
-    function no(s) { return tolower(s) ~ /^(0|false|no|off)$/ }
+    # Pass keys so gawk 5.3.2 never receives a missing array element as an argument.
+    function yes(key) { return tolower(cfg[key]) ~ /^(1|true|yes|on)$/ }
+    function no(key) { return tolower(cfg[key]) ~ /^(0|false|no|off)$/ }
     function warn(msg) { print "WARN: " msg; warnings++ }
     function scopes(name,    entries,n,i) {
       n = split(cfg[name], entries, ",")
@@ -61,17 +62,17 @@ check_env() {
         if (tolower(cfg["PREVIEW_DOMAIN"]) ~ /(^|\.)example\.com\.?$/)
           warn("Replace the DROPLANE_PREVIEW_DOMAIN example or leave it empty.")
       }
-      if (!no(cfg["TRUST_PROXY"]) && cfg["TRUSTED_PROXY_CIDRS"] ~ /\/0[[:space:]]*(,|$)/)
+      if (!no("TRUST_PROXY") && cfg["TRUSTED_PROXY_CIDRS"] ~ /\/0[[:space:]]*(,|$)/)
         warn("Narrow DROPLANE_TRUSTED_PROXY_CIDRS to the reverse proxy peers.")
-      if (yes(cfg["ADMIN_OIDC_ONLY"]) || cfg["OIDC_ISSUER"] != "" || cfg["OIDC_CLIENT_ID"] != "") {
+      if (yes("ADMIN_OIDC_ONLY") || cfg["OIDC_ISSUER"] != "" || cfg["OIDC_CLIENT_ID"] != "") {
         if (cfg["OIDC_ISSUER"] == "" || cfg["OIDC_CLIENT_ID"] == "")
           warn("OIDC needs both DROPLANE_OIDC_ISSUER and DROPLANE_OIDC_CLIENT_ID.")
         if (cfg["OIDC_ALLOWED_GROUPS"] cfg["OIDC_ALLOWED_EMAILS"] cfg["OIDC_ALLOWED_SUBJECTS"] !~ /[^,[:space:]]/)
           warn("No OIDC allowlist. Verify that the identity provider restricts this application to admins.")
       }
-      if (yes(cfg["ADMIN_OIDC_ONLY"]) && yes(cfg["ADMIN_ALLOW_TOKEN_LOGIN"]))
+      if (yes("ADMIN_OIDC_ONLY") && yes("ADMIN_ALLOW_TOKEN_LOGIN"))
         warn("DROPLANE_ADMIN_OIDC_ONLY conflicts with DROPLANE_ADMIN_ALLOW_TOKEN_LOGIN=true.")
-      if (!yes(cfg["ADMIN_OIDC_ONLY"]) && !no(cfg["ADMIN_ALLOW_TOKEN_LOGIN"])) {
+      if (!yes("ADMIN_OIDC_ONLY") && !no("ADMIN_ALLOW_TOKEN_LOGIN")) {
         if (cfg["ADMIN_ALLOW_TOKEN_LOGIN"] == "")
           warn("Token web login follows the stored policy (enabled on a fresh database). Verify /admin/security.")
         else
@@ -82,14 +83,14 @@ check_env() {
       if (cfg["ZSIGN_P12"] != "" || cfg["ZSIGN_PROVISION"] != "") {
         if (cfg["ZSIGN_P12"] == "" || cfg["ZSIGN_PROVISION"] == "")
           warn("Signing needs both DROPLANE_ZSIGN_P12 and DROPLANE_ZSIGN_PROVISION.")
-        if (!yes(cfg["ZSIGN_REQUIRE_SIGN_TOKEN"]))
+        if (!yes("ZSIGN_REQUIRE_SIGN_TOKEN"))
           warn("Set DROPLANE_ZSIGN_REQUIRE_SIGN_TOKEN=true to exclude the administrator token from signing.")
         else if (cfg["SIGN_TOKENS"] == "")
           warn("Signing requires a dedicated token but DROPLANE_SIGN_TOKENS is empty.")
         if (cfg["ZSIGN_APP_BUNDLES"] == "" || cfg["ZSIGN_ALLOWED_TEAM_IDS"] == "")
           warn("Pin DROPLANE_ZSIGN_APP_BUNDLES and DROPLANE_ZSIGN_ALLOWED_TEAM_IDS.")
       }
-      if (cfg["ALLOW_TROLLSTORE"] != "" && !yes(cfg["ALLOW_TROLLSTORE"]) && !no(cfg["ALLOW_TROLLSTORE"]))
+      if (cfg["ALLOW_TROLLSTORE"] != "" && !yes("ALLOW_TROLLSTORE") && !no("ALLOW_TROLLSTORE"))
         warn("Invalid DROPLANE_ALLOW_TROLLSTORE boolean.")
       exit (warnings ? 1 : 0)
     }
