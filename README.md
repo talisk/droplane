@@ -48,16 +48,22 @@ Choose **either** Docker Compose or a single static binary (`systemd`).
 git clone https://github.com/talisk/droplane.git && cd droplane
 umask 077 && cp deploy/env.example .env && chmod 600 .env
 ```
-Edit `.env` and set at least these values (generate secrets with `openssl rand -hex 24`):
+Edit `.env` using your HTTPS origin with no subpath, query or fragment. Replace the trusted addresses with your proxy peer IPs. Leave the preview domain empty for a single domain or use a wildcard base such as `p.example.com`.
+
 ```ini
 DROPLANE_BASE_URL=https://drop.example.com
-DROPLANE_PREVIEW_DOMAIN=                     # single domain, or set to e.g. p.example.com
-DROPLANE_ADMIN_TOKEN=<random-48-hex-chars>   # required: admin API & initial /admin login
-DROPLANE_UPLOAD_TOKENS=my-app:<unique-secret> # give CI only the secret after the colon
-DROPLANE_DATA_ENCRYPTION_KEY=<unique-secret>  # protects TOTP seeds, back up separately
+DROPLANE_PREVIEW_DOMAIN=
+DROPLANE_ADMIN_TOKEN=
+DROPLANE_UPLOAD_TOKENS=
+DROPLANE_DATA_ENCRYPTION_KEY=
 DROPLANE_TRUST_PROXY=true
-DROPLANE_TRUSTED_PROXY_CIDRS=127.0.0.1/32,172.18.0.1/32 # your reverse proxy peer IP
+DROPLANE_TRUSTED_PROXY_CIDRS=127.0.0.1/32,172.18.0.1/32
 ```
+
+**Fill in the blank secrets before starting.** Run `openssl rand -hex 24` separately for each secret to generate distinct 48-character hex strings. The admin token is required. Prefix the upload secret with the app slug and a colon, e.g. `my-app:`, and give CI only the secret after the colon. Back up the independent TOTP data encryption key separately. Each API token needs at least 32 characters. In Compose `.env` files, single-quote entire values containing `$`, including password hashes, OIDC secrets, signing passwords and notification URLs.
+
+**Upgrading from v0.1.0?** Follow the [key migration and rollback steps](deploy/DEPLOYMENT.md#upgrade) first. If you used an example token, restrict access and rotate it immediately. Disabling token login in the console leaves admin API access enabled.
+
 Run `bash deploy/preflight.sh --check-env .env` to review the file locally. Revisit token login warnings once you have completed the initial sign-in.
 
 Start the container (listens on `127.0.0.1:8090`):
@@ -129,7 +135,7 @@ curl -s -o /dev/null -w '%{http_code}\n' https://drop.example.com/
 | Variable | Required | What it does |
 | --- | --- | --- |
 | `DROPLANE_BASE_URL` | Yes | HTTPS URL reachable by testers, e.g. `https://drop.example.com` |
-| `DROPLANE_ADMIN_TOKEN` | Yes | Full-access API token (`>= 16` random chars via `openssl rand -hex 24`) |
+| `DROPLANE_ADMIN_TOKEN` | Yes | Full-access API token (`>= 32` random chars via `openssl rand -hex 24`) |
 | `DROPLANE_PREVIEW_DOMAIN` | No | Wildcard domain for Web previews (e.g. `p.example.com`); leave empty for `/w/<token>/` |
 | `DROPLANE_UPLOAD_TOKENS` | No | Write-only upload tokens (comma-separated; supports `app1+app2:<secret>` scoping) |
 | `DROPLANE_ALLOW_TROLLSTORE` | No | Defaults to `true`. Set `false` to block new TrollStore releases and groups containing them. Revoke existing links separately |
@@ -173,6 +179,9 @@ droplane revoke <token>
 droplane group revoke --revoke-releases <group-token>
 droplane stats
 ```
+
+`--resign-remote` requires an exported `.ipa` file. Bundles validate inputs before publishing individual releases. If an upload fails or the server explicitly rejects the group, an admin client attempts to revoke confirmed releases from that run. Upload and sign tokens cannot revoke. An uncertain group result preserves the releases. Follow the CLI's [cleanup instructions](deploy/DEPLOYMENT.md#bundle-recovery) before retrying.
+
 *(You can also prune old builds, run disk GC, and batch-delete from the web UI at `/admin`.)*
 
 ---
@@ -199,4 +208,5 @@ Droplane includes three ready-to-use **Agent Skills** (for Claude Code, Codex, C
 - [deploy/oidc-authentik.md](deploy/oidc-authentik.md) — TOTP 2FA and OIDC SSO setup (authentik, Authelia, Keycloak, Pocket ID)
 - [deploy/preflight.sh](deploy/preflight.sh) — Read-only pre-deploy check for remote Linux servers
 - [deploy/backup.sh](deploy/backup.sh) — Encrypted online SQLite backups and test restores. Back up artifacts and configuration separately
+- [Security and private reporting](SECURITY.md) · [Contributing and validation](CONTRIBUTING.md)
 - [LICENSE](LICENSE) — MIT License

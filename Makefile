@@ -1,4 +1,4 @@
-VERSION ?= $(shell git describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$$' || echo 0.1.0-dev)
+VERSION ?= $(shell git describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$$' || echo 0.2.0-dev)
 COMMIT  ?= $(shell git describe --always --dirty --abbrev=40 --match '' 2>/dev/null || echo local)
 LDFLAGS := -s -w -X github.com/talisk/droplane/internal/cli.Version=$(VERSION) -X github.com/talisk/droplane/internal/cli.Commit=$(COMMIT)
 

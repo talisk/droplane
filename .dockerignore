@@ -5,6 +5,8 @@
 !go.sum
 !cmd/**/*.go
 !internal/**/*.go
+!internal/store/migrations/001_baseline.sql
+!internal/store/migrations/002_group_members.sql
 !internal/server/ui/templates/*.html
 !internal/server/ui/static/*.css
 !internal/server/ui/static/*.svg

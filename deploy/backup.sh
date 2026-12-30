@@ -45,19 +45,32 @@ PRAGMA trusted_schema=OFF;
 .backup snapshot.db
 SQL
   )
+  # A WAL snapshot may still have the WAL header but no sidecars. Convert the
+  # private copy before opening it read-only, including on macOS SQLite.
+  "${sqlite[@]}" "$snapshot" 'PRAGMA trusted_schema=OFF; PRAGMA journal_mode=DELETE;' >/dev/null
+else
+  age -d -i "$3" -o "$snapshot" < "$2"
+fi
+
+# The baseline from v0.1.0 has user_version=0. Never certify a schema that may
+# have added session tables or changed which credentials must be stripped.
+version="$("${sqlite[@]}" -readonly "$snapshot" 'PRAGMA trusted_schema=OFF; PRAGMA user_version;')"
+case "$version" in
+  0|1|2) ;;
+  *) fail 'unsupported SQLite schema version' ;;
+esac
+
+if [[ "$1" == create ]]; then
   # Work only on the private copy. Commit everything into a single file and remove
   # stale pages so restoring the database cannot revive active browser sessions.
   "${sqlite[@]}" "$snapshot" >/dev/null <<'SQL'
 PRAGMA trusted_schema=OFF;
-PRAGMA journal_mode=DELETE;
 BEGIN;
 DELETE FROM admin_sessions;
 DELETE FROM admin_2fa_challenges;
 COMMIT;
 VACUUM;
 SQL
-else
-  age -d -i "$3" -o "$snapshot" < "$2"
 fi
 
 # Check core tables and columns even for empty installations. Never print database values.
@@ -76,6 +89,27 @@ SELECT (SELECT count(*) FROM admin_sessions) + (SELECT count(*) FROM admin_2fa_c
 SQL
 )"
 [[ "$result" == $'ok\n6\n0' ]] || fail 'integrity, schema or session check failed'
+
+if [[ "$version" == 2 ]]; then
+  # Integrity and foreign-key checks alone cannot detect missing members.
+  result="$("${sqlite[@]}" -readonly "$snapshot" <<'SQL'
+PRAGMA trusted_schema=OFF;
+SELECT count(*) FROM sqlite_master WHERE
+  (type='table' AND name='release_group_members') OR
+  (type='index' AND tbl_name='release_group_members' AND name='idx_group_members_release') OR
+  (type='trigger' AND tbl_name='release_groups' AND name IN ('group_members_insert','group_members_update'));
+SELECT count(*) FROM pragma_foreign_key_list('release_group_members')
+  WHERE "table"='release_groups' AND "from"='group_token' AND "to"='token' AND on_delete='CASCADE';
+SELECT count(*) FROM pragma_foreign_key_check;
+WITH expected AS (
+  SELECT g.token, j.value FROM release_groups AS g, json_each(g.release_tokens_json) AS j WHERE j.type='text'
+)
+SELECT EXISTS(SELECT * FROM expected EXCEPT SELECT group_token, release_token FROM release_group_members)
+    OR EXISTS(SELECT group_token, release_token FROM release_group_members EXCEPT SELECT * FROM expected);
+SQL
+)"
+  [[ "$result" == $'4\n1\n0\n0' ]] || fail 'group membership or foreign key check failed'
+fi
 
 if [[ "$1" == create ]]; then
   # Only encrypted bytes enter the destination directory. link(2) atomically

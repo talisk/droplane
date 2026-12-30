@@ -48,16 +48,22 @@
 git clone https://github.com/talisk/droplane.git && cd droplane
 umask 077 && cp deploy/env.example .env && chmod 600 .env
 ```
-编辑 `.env`，至少填好这几项（密钥用 `openssl rand -hex 24` 生成）：
+在 `.env` 填入实际 HTTPS 域名和端口，地址中不能有子路径、参数或片段。按实际反代来源修改可信 IP。单域名部署留空预览域名，泛域名部署可填 `p.example.com`。
+
 ```ini
 DROPLANE_BASE_URL=https://drop.example.com
-DROPLANE_PREVIEW_DOMAIN=                    # 单域名留空，泛域名示例为 p.example.com
-DROPLANE_ADMIN_TOKEN=<随机48位十六进制>        # 必填：管理 API 与首次登录 /admin
-DROPLANE_UPLOAD_TOKENS=my-app:<独立随机密钥>  # 按项目授权，客户端只填冒号后的密钥
-DROPLANE_DATA_ENCRYPTION_KEY=<独立随机密钥>  # 单独备份，用于加密 TOTP 种子
+DROPLANE_PREVIEW_DOMAIN=
+DROPLANE_ADMIN_TOKEN=
+DROPLANE_UPLOAD_TOKENS=
+DROPLANE_DATA_ENCRYPTION_KEY=
 DROPLANE_TRUST_PROXY=true
-DROPLANE_TRUSTED_PROXY_CIDRS=127.0.0.1/32,172.18.0.1/32 # 反代所在来源 IP
+DROPLANE_TRUSTED_PROXY_CIDRS=127.0.0.1/32,172.18.0.1/32
 ```
+
+**请先填入独立密钥。** 每项分别运行一次 `openssl rand -hex 24`，生成不同的 48 位十六进制串。管理员令牌必填。给上传令牌加上项目名前缀，如 `my-app:`，CI 只接收冒号后的密钥。单独保管并备份 TOTP 数据加密密钥。每个 API 令牌至少 32 个字符。Compose 的 `.env` 中，含 `$` 的值要用单引号包住整个值，包括密码哈希、OIDC 密钥、签名密码和通知地址。
+
+**从 v0.1.0 升级** 请先看[密钥迁移与回滚步骤](deploy/DEPLOYMENT.md#upgrade)。若曾使用示例令牌，立即限制访问并轮换。关闭令牌网页登录后，管理员令牌仍能调用 API。
+
 首次启动前可运行 `bash deploy/preflight.sh --check-env .env`。它只读检查文件，令牌网页登录等警告需在完成首次登录后复核。
 
 启动服务（监听本机 `127.0.0.1:8090`）：
@@ -129,7 +135,7 @@ curl -s -o /dev/null -w '%{http_code}\n' https://drop.example.com/
 | 变量名 | 必填 | 作用 |
 | --- | --- | --- |
 | `DROPLANE_BASE_URL` | 是 | 测试设备可访问的 HTTPS 地址，如 `https://drop.example.com` |
-| `DROPLANE_ADMIN_TOKEN` | 是 | 管理员接口令牌（至少 16 位随机字符，用 `openssl rand -hex 24` 生成） |
+| `DROPLANE_ADMIN_TOKEN` | 是 | 管理员接口令牌（至少 32 位随机字符，用 `openssl rand -hex 24` 生成） |
 | `DROPLANE_PREVIEW_DOMAIN` | 否 | Web 预览泛域名（如 `p.example.com`）；不填则自动用单域名 `/w/<token>/` |
 | `DROPLANE_UPLOAD_TOKENS` | 否 | 只写上传令牌（逗号分隔，支持写成 `app1+app2:<密钥>` 限定项目） |
 | `DROPLANE_ALLOW_TROLLSTORE` | 否 | 默认 `true`。设为 `false` 阻止新建此类发布及含它的合集，已发链接须另行撤销 |
@@ -173,6 +179,9 @@ droplane revoke <token>
 droplane group revoke --revoke-releases <group-token>
 droplane stats
 ```
+
+`--resign-remote` 只接收已导出的 `.ipa` 文件。合集会先检查本地输入，再逐项发布。若上传失败或服务端明确拒绝建组，管理员凭据可尝试撤销本次已确认的子版本。上传或签名令牌无撤销权限。建组结果不明时会保留子版本，请按 CLI 提示私下核对后再重试。详见[失败处理](deploy/DEPLOYMENT.md#bundle-recovery)。
+
 *（批量撤销、按保留份数清理旧包、手动磁盘 GC 也可以直接在 `/admin` 网页里点按钮完成。）*
 
 ---
@@ -199,4 +208,5 @@ Droplane 自带三套无状态 **Agent Skills**（适配 Claude Code、Codex、C
 - [deploy/oidc-authentik.md](deploy/oidc-authentik.md) — TOTP 两步验证与 OIDC 单点登录配置（authentik / Authelia / Keycloak / Pocket ID）
 - [deploy/preflight.sh](deploy/preflight.sh) — 上线前远程主机只读体检脚本
 - [deploy/backup.sh](deploy/backup.sh) — SQLite 在线加密备份与临时恢复验证，产物及配置需另行备份
+- [安全报告与适用边界](SECURITY.md) · [贡献与验证指南](CONTRIBUTING.md)
 - [LICENSE](LICENSE) — MIT 开源协议

@@ -50,13 +50,13 @@ expect 'Single-domain'
 envfile="$tmp/file with spaces"
 cat > "$envfile" <<'EOF'
 DROPLANE_BASE_URL=https://drop.test
-DROPLANE_ADMIN_TOKEN=test-canary-admin
+DROPLANE_ADMIN_TOKEN=test-canary-admin-b2ef7b62d9ac3f079d3e
 DROPLANE_ADMIN_ALLOW_TOKEN_LOGIN="false"
-DROPLANE_UPLOAD_TOKENS=first+second:test-canary-upload
-DROPLANE_SIGN_TOKENS='first:test-canary-sign'
+DROPLANE_UPLOAD_TOKENS=first+second:test-canary-upload-b2ef7b62d9ac3f079d3e
+DROPLANE_SIGN_TOKENS='first:test-canary-sign-b2ef7b62d9ac3f079d3e'
 # DROPLANE_ADMIN_ALLOW_TOKEN_LOGIN=true
 EOF
-printf 'DROPLANE_ADMIN_USERNAME=$(touch "%s")\n' "$tmp/executed" >> "$envfile"
+printf "DROPLANE_ADMIN_USERNAME='\$(touch \"%s\")'\n" "$tmp/executed" >> "$envfile"
 check 0 --check-env "$envfile"
 [[ ! -e "$tmp/executed" ]]
 
@@ -65,7 +65,7 @@ DROPLANE_ADMIN_ALLOW_TOKEN_LOGIN=ON
 DROPLANE_ADMIN_PASSWORD=test-canary-plaintext
 DROPLANE_LISTEN=0.0.0.0:8090
 DROPLANE_TRUSTED_PROXY_CIDRS=127.0.0.1,::/0
-DROPLANE_UPLOAD_TOKENS=first:test-canary-upload,test-canary-global
+DROPLANE_UPLOAD_TOKENS=first:test-canary-upload-b2ef7b62d9ac3f079d3e,test-canary-global
 DROPLANE_SIGN_TOKENS=test-canary-global-sign
 DROPLANE_PREVIEW_DOMAIN=p.example.com
 DROPLANE_ADMIN_OIDC_ONLY=yes
@@ -108,7 +108,34 @@ DROPLANE_ALLOW_TROLLSTORE=false
 EOF
 check 1 --check-env "$envfile"
 expect 'DROPLANE_SIGN_TOKENS is empty'
-echo 'DROPLANE_SIGN_TOKENS=demo:test-canary-sign' >> "$envfile"
+echo 'DROPLANE_SIGN_TOKENS=demo:test-canary-sign-b2ef7b62d9ac3f079d3e' >> "$envfile"
+check 0 --check-env "$envfile"
+
+base="$tmp/base"
+cp "$envfile" "$base"
+for value in '<random-48-hex-chars>' 'long-<test-canary>-template-123456789' 'aaaabbbbccccddddaaaabbbbccccdddd' '0123456789abcdef0123456789abcdef'; do
+  cp "$base" "$envfile"
+  printf 'DROPLANE_ADMIN_TOKEN=%s   # trailing comment\n' "$value" >> "$envfile"
+  check 1 --check-env "$envfile"
+  expect 'DROPLANE_ADMIN_TOKEN'
+done
+cp "$base" "$envfile"
+cat >> "$envfile" <<'EOF'
+DROPLANE_BASE_URL=https://drop.test/private
+DROPLANE_UPLOAD_TOKENS=demo:<random-48-hex-chars>
+DROPLANE_DATA_ENCRYPTION_KEY=short
+DROPLANE_SIGN_TOKENS=demo:aaaabbbbccccdddd
+DROPLANE_ADMIN_PASSWORD_HASH=$pbkdf2-sha256$i=600000$test-canary
+DROPLANE_OIDC_CLIENT_SECRET="test-canary$more"
+EOF
+check 1 --check-env "$envfile"
+for msg in BASE_URL UPLOAD_TOKENS DATA_ENCRYPTION_KEY SIGN_TOKENS ADMIN_PASSWORD_HASH OIDC_CLIENT_SECRET 'single quotes'; do expect "$msg"; done
+cp "$base" "$envfile"
+cat >> "$envfile" <<'EOF'
+DROPLANE_ADMIN_PASSWORD_HASH='$pbkdf2-sha256$i=600000$test-canary'   # comment
+DROPLANE_OIDC_CLIENT_SECRET='test-canary # keep $value'
+DROPLANE_WEBHOOK_URL=https://service.test/hook # ignore $comment
+EOF
 check 0 --check-env "$envfile"
 
 check 2 -bad-target

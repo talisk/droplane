@@ -13,7 +13,9 @@ Use this skill when the user wants to **deploy, upgrade, configure, harden, back
 ## Security & Secret Rules
 
 - **NEVER** echo raw `DROPLANE_ADMIN_TOKEN`, `DROPLANE_UPLOAD_TOKENS`, `DROPLANE_SIGN_TOKENS`, `DROPLANE_DATA_ENCRYPTION_KEY`, `DROPLANE_OIDC_CLIENT_SECRET`, admin passwords, or `.p12` passwords in chat output or shell logs.
-- **NEVER** use placeholder or shared secrets across roles. Every token (`ADMIN`, `UPLOAD`, `SIGN`, `DATA_ENCRYPTION_KEY`) MUST be a unique `>= 16`-character cryptographically random secret (`openssl rand -hex 24`).
+- **NEVER** use placeholder or shared secrets across roles. Every token (`ADMIN`, `UPLOAD`, `SIGN`, `DATA_ENCRYPTION_KEY`) MUST be a unique `>= 32`-character cryptographically random secret (`openssl rand -hex 24`).
+- Single-quote Compose `.env` values containing `$`, including PBKDF2 hashes. Run `bash deploy/preflight.sh --check-env .env` before startup. Configure an OIDC allowlist if SSO is enabled.
+- Before upgrading, verify an encrypted backup and keep the matching artifacts, configuration and keys. If TOTP relies on the old admin token, configure an independent data key on the old binary and test login before rotating the token. See `deploy/DEPLOYMENT.md#upgrade`.
 - Generate and write server secrets directly on the target host (or pass them via private secret-input channels / stdin, never via CLI flags visible in `ps`).
 - Enforce strict permissions: `/etc/droplane/env` (`root:droplane`, mode `0640`), Docker `.env` (`0600`), `/var/lib/droplane` (`droplane:droplane`, mode `0750`).
 - **Origin isolation for `/admin`**: When `DROPLANE_PREVIEW_DOMAIN` is configured, ensure the reverse proxy also blocks `/w/*` on the primary origin (defense-in-depth alongside Droplane's built-in `404`).

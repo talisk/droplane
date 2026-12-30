@@ -45,6 +45,7 @@ umask 077 && cp deploy/env.example .env && chmod 600 .env
 DROPLANE_BUILD_COMMIT="$(git describe --always --dirty --abbrev=40 --match '')" docker compose up -d --build
 ```
 
+- Use a fresh `openssl rand -hex 24` value for each credential. Single-quote the entire value of any Compose `.env` setting containing `$`, including PBKDF2 hashes, OIDC secrets, signing passwords and notification URLs. See the [literal hash example](oidc-authentik.md#bootstrap-via-environment-variables-optional). A rendered Compose config can expose all credentials. Keep it out of build logs.
 - `docker-compose.yml` passes through the supported service settings (core, standalone admin bootstrap, OIDC SSO, quotas, notifications, optional `zsign`) and sets `DROPLANE_TRUST_PROXY=true` by default for reverse-proxied deployments.
 - To connect a Dockerized Droplane to a **private LAN/Tailnet IdP** (e.g. homelab `authentik`), uncomment `extra_hosts` (and optional CA mount) in [docker-compose.yml](../docker-compose.yml).
 
@@ -86,6 +87,8 @@ A token login skips TOTP. Keep the bootstrap console private, test another sign-
 
 Set a separate `DROPLANE_DATA_ENCRYPTION_KEY` before enrolling TOTP. For an existing installation using the default key, set the independent key while retaining the old admin token, restart, and verify a new TOTP login before rotating the token. Keep the matching key for each backup. Losing it can require offline 2FA recovery.
 
+Set an OIDC group, verified email or exact subject allowlist. These lists are alternatives. A match in any configured list grants access. Without a list, every user admitted by the IdP can administer Droplane. Startup and preflight warn about this case. Check a denied account before enabling SSO-only mode.
+
 See [oidc-authentik.md](oidc-authentik.md) for complete TOTP 2FA, authentik, Authelia, Keycloak, and Pocket ID setup guides.
 
 ---
@@ -101,11 +104,21 @@ Prefer local signing on a controlled build machine. For [Ad-Hoc distribution](ht
 - The configured files must be readable, nonempty regular files up to 8 MiB each. Symlinks are rejected. Use mode `0400` or `0600` for the service user's private key or .p12. Group and other users must have no write access to the profile and public certificate. A failed material check warns on startup and blocks re-signing while downloads continue. Profile and certificate time checks do not establish Apple trust, revocation status or build provenance.
 - Set `DROPLANE_ALLOW_TROLLSTORE=false` if this channel is outside your policy. It defaults to true for compatibility. The server refuses new releases declared as `ios-trollstore` and new groups containing them for all roles. Existing links retain their expiry and must be revoked separately. The switch does not inspect arbitrary uploads. Consult [upstream device support](https://github.com/opa334/TrollStore#supported-versions) and your team's policies. Browsers cannot reliably identify 16.7 RC build 20H18 or detect an installed app.
 
+<a id="bundle-recovery"></a>
+
+### Recovering from a failed bundle
+
+`--resign-remote` requires an exported IPA for Ad Hoc. The CLI checks the inputs before sending releases to Droplane. A bundle still consists of several separate requests.
+
+1. Check the CLI report for the app, UTC start time, child kinds and token prefixes. An authenticated admin client tries to revoke confirmed children after an upload failure or explicit group rejection. Upload and signing tokens have no revocation rights.
+2. On a timeout or ambiguous response, check whether the last upload or group exists before retrying. The CLI preserves children when group creation may have succeeded. An administrator can check the console or run `droplane list --app my-app --all --json` privately. This output contains access links. Match the full records before revoking unwanted releases. Run GC if file cleanup is pending.
+3. Check existing builds in App Store Connect. A successful external upload cannot be undone by Droplane. Use `--skip-asc-upload` when reusing it. Automatic retention may already have removed older releases.
+
 <a id="releases"></a>
 
 ## 5. Builds and releases
 
-Run `make dist` on a trusted checkout with Go 1.27.5 or later. This builds three binaries with CGO disabled and embeds a version and commit. An untagged build defaults to `0.1.0-dev`. The commit gets a `-dirty` suffix for tracked local changes. For Compose builds set `DROPLANE_BUILD_COMMIT` and optionally `DROPLANE_BUILD_VERSION` before building. Without metadata the image reports a development version and `docker`.
+Run `make dist` on a trusted checkout with Go 1.27.5 or later. This builds three binaries with CGO disabled and embeds a version and commit. An untagged build defaults to `0.2.0-dev`. The commit gets a `-dirty` suffix for tracked local changes. For Compose builds set `DROPLANE_BUILD_COMMIT` and optionally `DROPLANE_BUILD_VERSION` before building. Without metadata the image reports a development version and `docker`.
 
 The [CI workflow](../.github/workflows/ci.yml) tests pull requests, main pushes and version tags. Successful pushes retain binaries and `SHA256SUMS` as Actions artifacts for 14 days. A stable `vMAJOR.MINOR.PATCH` tag also stages a **draft** GitHub Release. Protect version tags, review the commit, assets and release notes, and publish manually. No public image is pushed. Check [Releases](https://github.com/talisk/droplane/releases) for published versions.
 
@@ -121,6 +134,12 @@ chmod +x droplane-linux-amd64
 # grep '  droplane-darwin-arm64$' SHA256SUMS | shasum -a 256 -c -
 ```
 
+For tags built with the updated workflow, check the [GitHub build provenance](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) for the downloaded binary and confirm the expected repository, workflow and source revision. The original v0.1.0 release predates this step.
+
+```bash
+gh attestation verify droplane-linux-amd64 --repo talisk/droplane
+```
+
 <a id="operations"></a>
 
 ## 6. Preflight, upgrades and recovery
@@ -133,6 +152,10 @@ bash deploy/preflight.sh user@your-vps drop.example.com probe.p.example.com
 ```
 
 The local check reads literal `KEY=value` assignments without executing them. Exit 0 means no warnings, 1 means review warnings, and 2 means a usage or input error. Verify Compose overrides, the stored login policy, TOTP and proxy ACLs separately. The SSH check reports host conditions and looks up DNS from the invoking machine. It accepts `SSH_OPTS` for connection settings.
+
+SQLite uses a single writer and up to two read-only WAL connections for public release and group lookups. Download counters still use the writer.
+
+Storage admission checks the database and disk when the logical quota is enabled. During streaming and extraction, outstanding reservations cover new bytes before writes. Publication, abandoned work or a GC retry can trigger another scan. Do not modify the data directory while the service is running. The console may cache directory sizes for 30 seconds. Quota enforcement never relies on this display cache. Allow space for the ZIP and its extracted contents to coexist.
 
 ### Back up and rehearse recovery
 
@@ -154,9 +177,19 @@ The tool takes an online SQLite snapshot, strips web sessions and pending 2FA ch
 
 **Recovery drill** Start with a new, private data directory on an isolated host. After verification, run `umask 077` and `age -d -i /secure/backup-identity.txt -o /new/data/droplane.db "$backup"` as the service user. Restore the matching `artifacts/` and key configuration. Never reuse another database's WAL or SHM files. Start the matching binary with external traffic and notifications disabled. Check health, TOTP login and a known download. Reconcile revocations, account changes and consumed recovery codes since the snapshot before exposing traffic. Preserve the old volume until checks pass.
 
+<a id="upgrade"></a>
+
 ### Upgrade and rollback
 
-Plan a short maintenance window. Record the current binary version and take a verified backup first. Install the replacement under `/opt/droplane/releases/<tag>/droplane`, update `/opt/droplane/current` and restart `droplane.service`. Check `droplane version`, `/healthz`, login and a test download. Startup may migrate SQLite. Switch back to the previous binary only if the schema remains compatible, otherwise restore the matching snapshot into a fresh directory and account for any writes after it.
+**Before upgrading from v0.1.0**, restrict access, record the running version and rehearse recovery from a verified backup. Preserve the matching artifacts, configuration and encryption key.
+
+1. **Protect TOTP first.** If TOTP uses the default admin-derived key, set a new independent `DROPLANE_DATA_ENCRYPTION_KEY` **on the old binary with the old admin token still set**. Restart privately and verify a fresh TOTP login before changing the token. If you already use an independent key, retain it. Legacy keys of 16–31 characters are still accepted if they pass the other checks. If an old key fails validation, disable and re-enroll TOTP privately on the old version with a new key before upgrading. Preserve the keys for earlier backups.
+2. **Rotate weak credentials.** Each admin, upload and signing token requires at least 32 printable non-space ASCII characters, at least eight distinct characters and no placeholder or repeating pattern. Generate independent secrets and update CLI and CI credentials. If the old example token was deployed, treat it as exposed. Revoke sessions, inspect releases and account changes, and review signing access before restoring traffic. Disabling console token login leaves the admin API enabled.
+3. **Check settings.** Use a bare HTTPS origin for `DROPLANE_BASE_URL`. Invalid numeric limits or durations stop startup. `DROPLANE_ADMIN_SESSION_TTL` must be at least one second. Run the updated preflight. Stop the old service and take another matched snapshot after the credential changes.
+4. **Start the new binary.** For systemd, install under `/opt/droplane/releases/<tag>/droplane`, update `/opt/droplane/current` and restart `droplane.service`. SQLite upgrades from unversioned schema 0 via baseline 1 to 2, which indexes group membership. All pending migrations and `PRAGMA user_version` updates commit together. Startup rejects unknown versions. Leave the version field alone if a migration fails.
+5. **Verify** `droplane version`, `/healthz`, login, a known download and a group link. HTTPS sessions now use `__Host-` cookies, so sign in again after upgrading. Restart any interrupted OIDC or 2FA login. Regenerate recovery codes to replace older 8-symbol codes with new 16-symbol codes. Store the new set offline.
+
+**Rollback** Stop writes and preserve the failed volume. Restore the previous binary and its matching snapshot into a fresh directory using the recovery drill above. Reconcile changes since the snapshot before reopening traffic. There is no automatic down migration.
 
 ### Account recovery and maintenance
 

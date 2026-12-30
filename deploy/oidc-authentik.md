@@ -1,6 +1,6 @@
 # Self-Hosted Admin Authentication, TOTP 2FA & OIDC (authentik) Guide
 
-Droplane supports three complementary authentication mechanisms for the `/admin` console while keeping `DROPLANE_ADMIN_TOKEN` and `DROPLANE_UPLOAD_TOKENS` strictly for CLI / CI / REST API automation:
+Droplane supports three authentication methods for `/admin`. The admin API token also grants console access until you disable token web login.
 
 1. **Standalone Admin Account + RFC 6238 TOTP 2FA** (PBKDF2-HMAC-SHA256 600k iterations, 30s TOTP with replay protection, 8 one-time recovery codes, per-session CSRF tokens, sliding-window brute-force rate limiting).
 2. **Native OIDC Single Sign-On** (Authorization Code + PKCE `S256` + JWKS `RS256`/`PS256`/`ES256` signature verification + `UserInfo` enrichment + `groups` / `email` / `subject` allowlists).
@@ -14,21 +14,21 @@ Droplane supports three complementary authentication mechanisms for the `/admin`
 1. Sign in to `/admin` with `DROPLANE_ADMIN_TOKEN` and open **安全与鉴权 (`/admin/security`)**.
 2. Create your standalone **Username** and **Password** (`>= 10` characters).
 3. Click **开始配置 2FA**, scan the QR code in Apple Passwords / 1Password / Bitwarden / Google Authenticator, and confirm with a live 6-digit code.
-4. Save the **8 one-time recovery codes** (displayed only once).
+4. Save the **8 one-time recovery codes** offline. Each new code has 16 symbols in four groups. Existing 8-symbol codes still work. Regenerate the set to invalidate old codes.
 5. Verify the new account in another browser, then click **禁用令牌网页登录**. This immediately revokes all token-based web sessions. CLI and REST API access still work.
 
 ### Bootstrap via Environment Variables (Optional)
 Generate a PBKDF2-HMAC-SHA256 hash offline without storing a plaintext password in `/etc/droplane/env`:
 
 ```bash
-printf '%s\n' 'YourStrongPasswordHere' | droplane admin hash-password
+droplane admin hash-password
 ```
 
-Add the output to `/etc/droplane/env`:
+Paste the complete output in place of the abbreviated hash below. Keep the single quotes in `/etc/droplane/env` or Compose `.env`. [Compose interpolates variables](https://docs.docker.com/compose/how-tos/environment-variables/variable-interpolation/) in unquoted and double-quoted values. Single-quote other values containing `$` too.
 
 ```ini
 DROPLANE_ADMIN_USERNAME=admin
-DROPLANE_ADMIN_PASSWORD_HASH=$pbkdf2-sha256$i=600000$...
+DROPLANE_ADMIN_PASSWORD_HASH='$pbkdf2-sha256$i=600000$...'
 DROPLANE_ADMIN_ALLOW_TOKEN_LOGIN=false
 ```
 
@@ -40,12 +40,14 @@ Run directly on the Droplane host against the SQLite data directory:
 droplane admin reset-2fa --data-dir /var/lib/droplane
 
 # Reset standalone admin password (reads password from stdin) and revoke all sessions
-printf '%s\n' 'NewStrongPasswordHere' | droplane admin reset-password --data-dir /var/lib/droplane --username admin
+droplane admin reset-password --data-dir /var/lib/droplane --username admin
 ```
 
 ---
 
 ## Option B: Self-Hosted OIDC with authentik
+
+Set at least one group, verified email or exact subject allowlist. With all three lists empty, every user admitted to the application by the IdP gets administrator privileges. Startup and preflight warn about this configuration. Test both an allowed and a denied account before enabling OIDC-only login.
 
 ### 1. Create an OAuth2/OpenID Provider in authentik
 In **authentik Admin Interface → Applications → Providers → Create → OAuth2/OpenID Provider**:
@@ -75,7 +77,7 @@ In **authentik Admin Interface → Applications → Applications → Create**:
 ```ini
 DROPLANE_OIDC_ISSUER=https://auth.example.com/application/o/droplane/
 DROPLANE_OIDC_CLIENT_ID=<client_id>
-DROPLANE_OIDC_CLIENT_SECRET=<client_secret>
+DROPLANE_OIDC_CLIENT_SECRET='<client_secret>'
 DROPLANE_OIDC_DISPLAY_NAME=authentik
 DROPLANE_OIDC_SCOPES=openid profile email groups
 

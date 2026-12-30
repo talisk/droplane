@@ -23,11 +23,22 @@ recipient="$(age-keygen -y identity)"
 export script recipient
 sqlite=(sqlite3 -batch -list -noheader -init /dev/null -bail)
 
-# Use the application's actual schema. Hold an open WAL writer while copying
-# so a plain file copy cannot pass as an online SQLite backup.
+# Use the same SQL files embedded in the binary, including the v0.1.0 baseline.
 db="source file.db"
-sed -n '/const schema = `$/,/^`$/{ /`/!p; }' "${script%/*}/../internal/store/sqlite.go" | "${sqlite[@]}" "$db"
+migrations="${script%/*}/../internal/store/migrations"
+"${sqlite[@]}" "$db" < "$migrations/001_baseline.sql"
 "${sqlite[@]}" "$db" <<'SQL'
+INSERT INTO release_groups(token,app_slug,app_name,release_tokens_json,created_at)
+  VALUES ('group','test','test','["committed","removed","committed"]',1);
+SQL
+bash "$script" create "$db" out/legacy.age "$recipient" >/dev/null
+bash "$script" verify out/legacy.age identity >/dev/null
+assert_clean
+
+# Hold an open WAL writer while copying so a plain file copy cannot pass.
+"${sqlite[@]}" "$db" < "$migrations/002_group_members.sql"
+"${sqlite[@]}" "$db" <<'SQL'
+PRAGMA user_version=2;
 PRAGMA journal_mode=WAL;
 INSERT INTO admin_accounts(id,username,password_hash,created_at,updated_at) VALUES (1,'admin','test',1,1);
 INSERT INTO admin_sessions(token_hash,csrf_token,subject,display_name,auth_method,created_at,last_seen_at,expires_at)
@@ -51,6 +62,7 @@ counts='SELECT (SELECT count(*) FROM admin_accounts), (SELECT count(*) FROM admi
 [[ "$("${sqlite[@]}" "$db" "$counts")" == '1|1|1' ]] || fail 'modified source'
 [[ "$("${sqlite[@]}" restored.db "$counts")" == '1|0|0' ]] || fail 'unexpected restored authentication state'
 [[ "$("${sqlite[@]}" restored.db 'SELECT token FROM releases;')" == 'committed' ]] || fail 'invalid WAL snapshot'
+[[ "$("${sqlite[@]}" restored.db 'PRAGMA user_version; SELECT count(*) FROM release_group_members;')" == $'2\n2' ]] || fail 'lost schema version or group membership'
 
 cp "$backup" original.age
 expect_failure create "$db" "$backup" "$recipient"
@@ -79,8 +91,19 @@ head -c 100 "$backup" > truncated.age
 expect_failure verify truncated.age identity
 age -r "$recipient" -o unsanitized.age "$db"
 expect_failure verify unsanitized.age identity
-"${sqlite[@]}" restored.db 'DROP TABLE release_groups;'
-expect_failure create restored.db out/unrelated.age "$recipient"
-age -r "$recipient" -o unrelated.age restored.db
-expect_failure verify unrelated.age identity
+
+check_invalid_snapshot() {
+  local name="$1"
+  cp restored.db "$name.db"
+  "${sqlite[@]}" "$name.db" "$2"
+  expect_failure create "$name.db" "out/$name.age" "$recipient"
+  [[ ! -e "out/$name.age" ]] || fail "published invalid $name backup"
+  age -r "$recipient" -o "$name.age" "$name.db"
+  expect_failure verify "$name.age" identity
+}
+check_invalid_snapshot missing_table 'DROP TABLE release_groups;'
+check_invalid_snapshot missing_trigger 'DROP TRIGGER group_members_update;'
+check_invalid_snapshot missing_member "DELETE FROM release_group_members WHERE release_token='committed';"
+check_invalid_snapshot foreign_key "PRAGMA foreign_keys=OFF; INSERT INTO release_group_members VALUES ('orphan','extra');"
+check_invalid_snapshot future 'PRAGMA user_version=999;'
 echo 'SQLite backup tests passed.'

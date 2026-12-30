@@ -21,39 +21,72 @@ check_env() {
   fi
   [[ "$file" != -* ]] || file="./$file"
   permissions="$(stat -Lc '%a %U:%G' "$file" 2>/dev/null || stat -Lf '%Lp %Su:%Sg' "$file")"
-  awk -v perms="$permissions" '
+  LC_ALL=C awk -v perms="$permissions" '
     function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
     # Pass keys so gawk 5.3.2 never receives a missing array element as an argument.
     function yes(key) { return tolower(cfg[key]) ~ /^(1|true|yes|on)$/ }
     function no(key) { return tolower(cfg[key]) ~ /^(0|false|no|off)$/ }
     function warn(msg) { print "WARN: " msg; warnings++ }
-    function scopes(name,    entries,n,i) {
+    function secret(name, value,    i,c,n,chars) {
+      if (length(value) < 32)
+        warn("DROPLANE_" name " needs at least 32 random characters. Generate each secret separately with openssl rand -hex 24.")
+      if (tolower(value) ~ /[<>]|replace[-_]with|change[-_]?me|your[-_](token|secret)|placeholder|insert_|secret_here|todo_replace|random[-_]48[-_]hex[-_]chars|replace[-_]me|put-your-|\$[({]/)
+        warn("DROPLANE_" name " contains a placeholder. Replace it with a random secret.")
+      if (value ~ /[^!-~]/)
+        warn("DROPLANE_" name " contains whitespace or non-printable or non-ASCII characters.")
+      if (value == "") return
+      n = 0
+      for (i = 1; i <= length(value); i++) {
+        c = substr(value, i, 1)
+        if (!(c in chars)) n++
+        chars[c] = 1
+      }
+      if (n < 8 || index(substr(value value, 2, 2*length(value)-2), value))
+        warn("DROPLANE_" name " has low character diversity or a repeated pattern.")
+      if (value in used) warn("DROPLANE_" name " reuses a secret. Use independent secrets.")
+      used[value] = 1
+    }
+    function scopes(name,    entries,n,i,v,sep) {
       n = split(cfg[name], entries, ",")
       for (i = 1; i <= n; i++) {
-        if (trim(entries[i]) != "" && !index(entries[i], ":")) {
-          warn("DROPLANE_" name " includes unscoped access. Prefer app:secret per project.")
-          return
-        }
+        v = trim(entries[i])
+        if (v == "") continue
+        sep = index(v, ":")
+        if (!sep) warn("DROPLANE_" name " includes unscoped access. Prefer app:secret per project.")
+        secret(name, trim(substr(v, sep+1)))
       }
     }
-    /^[[:space:]]*DROPLANE_[A-Z0-9_]+[[:space:]]*=/ {
+    /^[[:space:]]*(export[[:space:]]+)?DROPLANE_[A-Z0-9_]+[[:space:]]*=/ {
       k = trim(substr($0, 1, index($0, "=")-1))
+      sub(/^(export[[:space:]]+)?DROPLANE_/, "", k)
       v = trim(substr($0, index($0, "=")+1))
-      if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v)-2)
-      sub(/^DROPLANE_/, "", k)
+      # Single-line literal assignments only. Ignore trailing comments, but
+      # preserve spaces and # inside quoted values. Never evaluate env syntax.
+      quoted = match(v, /^(\047([^\047]|\\\047)*\047|"([^"]|\\")*")[[:space:]]*(#.*)?$/)
+      literal = quoted && substr(v,1,1) == "\047"
+      if (quoted) {
+        match(v, /^(\047([^\047]|\\\047)*\047|"([^"]|\\")*")/)
+        v = substr(v, 2, RLENGTH-2)
+      } else {
+        sub(/[[:space:]]+#.*/, "", v)
+      }
+      interpolation[k] = !literal && index(v, "$")
       cfg[k] = trim(v)
     }
     END {
       print "Local public-deployment review (literal KEY=value only). Verify runtime overrides, proxy ACLs and 2FA separately."
       if (perms !~ /^(400|600) / && perms !~ /^(440|640) root:droplane$/)
         warn("Restrict env file permissions to 0600 or root:droplane 0640 for systemd.")
-      if (length(cfg["ADMIN_TOKEN"]) < 16)
-        warn("DROPLANE_ADMIN_TOKEN needs a unique random secret of at least 16 characters.")
+      for (k in interpolation)
+        if (interpolation[k]) warn("DROPLANE_" k " contains $ outside single quotes. In Compose .env files use single quotes to prevent interpolation.")
+      v = cfg["ADMIN_TOKEN"]
+      secret("ADMIN_TOKEN", v)
+      if (cfg["DATA_ENCRYPTION_KEY"] != "") secret("DATA_ENCRYPTION_KEY", cfg["DATA_ENCRYPTION_KEY"])
       if (cfg["ADMIN_PASSWORD"] != "")
         warn("Remove the plaintext DROPLANE_ADMIN_PASSWORD after bootstrap or use DROPLANE_ADMIN_PASSWORD_HASH.")
       if (cfg["LISTEN"] != "" && cfg["LISTEN"] !~ /^(127\.|localhost:|\[::1\]:)/)
         warn("Check DROPLANE_LISTEN and firewall rules. Prefer loopback behind a local proxy.")
-      if (cfg["BASE_URL"] !~ /^https:\/\/[^\/]+/ || tolower(cfg["BASE_URL"]) ~ /[\/.]example\.com([.:\/]|$)/)
+      if (cfg["BASE_URL"] !~ /^https:\/\/[^\/?#@[:space:]]+\/?$/ || tolower(cfg["BASE_URL"]) ~ /[\/.]example\.com([.:\/]|$)/)
         warn("Set DROPLANE_BASE_URL to the real HTTPS origin.")
       if (cfg["PREVIEW_DOMAIN"] == "")
         print "Single-domain previews use an opaque-origin sandbox. Keep /w/ enabled. Check SPA storage and module loading."

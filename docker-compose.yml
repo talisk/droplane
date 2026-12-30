@@ -13,7 +13,7 @@ services:
     build:
       context: .
       args:
-        VERSION: "${DROPLANE_BUILD_VERSION:-0.1.0-dev}"
+        VERSION: "${DROPLANE_BUILD_VERSION:-0.2.0-dev}"
         COMMIT: "${DROPLANE_BUILD_COMMIT:-docker}"
     container_name: droplane
     restart: unless-stopped
@@ -29,7 +29,7 @@ services:
       DROPLANE_TRUST_PROXY: "${DROPLANE_TRUST_PROXY:-true}"
       DROPLANE_TRUSTED_PROXY_CIDRS: "${DROPLANE_TRUSTED_PROXY_CIDRS:-}"
 
-      # API / CLI tokens (all unique >= 16-char random secrets)
+      # API / CLI tokens (all unique >= 32-char random secrets)
       DROPLANE_ADMIN_TOKEN: "${DROPLANE_ADMIN_TOKEN:?set DROPLANE_ADMIN_TOKEN in .env}"
       DROPLANE_UPLOAD_TOKENS: "${DROPLANE_UPLOAD_TOKENS:-}"
       DROPLANE_SIGN_TOKENS: "${DROPLANE_SIGN_TOKENS:-}"
