@@ -1,6 +1,6 @@
 # Droplane Deployment Guide
 
-Droplane is built to adapt cleanly to different self-hosted environments without forcing a single hosting stack, reverse proxy, DNS setup, or identity provider. Pick one choice from each axis below and combine them freely.
+Plan for one process per data directory. SQLite, uploaded packages and extracted Web previews live on local disk. Keep the data directory on a persistent volume. Replacing the host, restarting the process or losing the disk can interrupt every link. Multiple replicas on a shared volume are unsupported.
 
 > **AI Agent Deployment Skill**: To drive host preflight, installation, reverse-proxy TLS, `/admin` auth hardening, upgrades, or offline recovery with an AI coding assistant, use [skill/droplane-deploy/SKILL.md](../skill/droplane-deploy/SKILL.md). Once deployed, sign in to **`/admin/skills`** to download all bundled Agent Skills (`droplane`, `droplane-manage`, `droplane-deploy`) and copy ready-to-run server-binding commands.
 
@@ -8,25 +8,30 @@ Droplane is built to adapt cleanly to different self-hosted environments without
 
 ## 1. Choose Your Runtime
 
-### Option A: Single Static Binary + `systemd` (Lowest Overhead, ~15–30 MiB RAM)
-Ideal for 1–2 GiB Linux VPS instances without swap.
+### Option A: Single Static Binary + `systemd`
+Requires **Go `>= 1.27.5`** and **`make`** on the build machine (cross-compile from your workstation when deploying to minimal Linux servers whose distro Go is older).
 
 ```bash
-# Build static Linux amd64 binary (CGO_ENABLED=0)
-make build-linux-amd64
+# On your workstation (cross-compile static Linux binary with CGO_ENABLED=0):
+git clone https://github.com/talisk/droplane.git && cd droplane
+ARCH=amd64   # or: arm64
+make "build-linux-${ARCH}"
+scp "bin/droplane-linux-${ARCH}" deploy/env.example deploy/droplane.service.example user@your-vps:/tmp/
 
 # On the server:
+ARCH=amd64   # match uploaded binary
 sudo useradd --system --home /var/lib/droplane --shell /usr/sbin/nologin droplane
 sudo install -d -o droplane -g droplane -m 0750 /var/lib/droplane
 sudo install -d -m 0755 /etc/droplane /opt/droplane/releases/v1
-sudo install -m 0755 droplane-linux-amd64 /opt/droplane/releases/v1/droplane
+sudo install -m 0755 "/tmp/droplane-linux-${ARCH}" /opt/droplane/releases/v1/droplane
 sudo ln -sfn /opt/droplane/releases/v1 /opt/droplane/current
 sudo ln -sfn /opt/droplane/current/droplane /usr/local/bin/droplane
 
 # Configure /etc/droplane/env (root:droplane 0640) from deploy/env.example
-sudo install -o root -g droplane -m 0640 deploy/env.example /etc/droplane/env
+sudo install -o root -g droplane -m 0640 /tmp/env.example /etc/droplane/env
 # Edit /etc/droplane/env with your domain and tokens, then install unit:
-sudo install -m 0644 deploy/droplane.service.example /etc/systemd/system/droplane.service
+sudo install -m 0644 /tmp/droplane.service.example /etc/systemd/system/droplane.service
+rm -f "/tmp/droplane-linux-${ARCH}" /tmp/env.example /tmp/droplane.service.example
 sudo systemctl daemon-reload
 sudo systemctl enable --now droplane.service
 ```
@@ -35,12 +40,12 @@ sudo systemctl enable --now droplane.service
 Ideal when you already manage services with Docker or Portainer.
 
 ```bash
-cp deploy/env.example .env
+umask 077 && cp deploy/env.example .env && chmod 600 .env
 # Edit .env: set DROPLANE_BASE_URL and DROPLANE_ADMIN_TOKEN (plus optional OIDC / preview domain)
-docker compose up -d
+DROPLANE_BUILD_COMMIT="$(git describe --always --dirty --abbrev=40 --match '')" docker compose up -d --build
 ```
 
-- `docker-compose.yml` passes through **all** Droplane environment variables (core, standalone admin bootstrap, OIDC SSO, quotas, notifications, optional `zsign`) and sets `DROPLANE_TRUST_PROXY=true` by default for reverse-proxied deployments.
+- `docker-compose.yml` passes through the supported service settings (core, standalone admin bootstrap, OIDC SSO, quotas, notifications, optional `zsign`) and sets `DROPLANE_TRUST_PROXY=true` by default for reverse-proxied deployments.
 - To connect a Dockerized Droplane to a **private LAN/Tailnet IdP** (e.g. homelab `authentik`), uncomment `extra_hosts` (and optional CA mount) in [docker-compose.yml](../docker-compose.yml).
 
 ---
@@ -53,8 +58,13 @@ docker compose up -d
 | **Single-Domain Mode** | `drop.example.com` only (standard HTTP-01 TLS) | `https://drop.example.com/w/<token>/` | Fastest setup when DNS-01 wildcard certs are unavailable (leave `DROPLANE_PREVIEW_DOMAIN=` empty; `/w/<token>/` runs under an opaque-origin CSP sandbox without `allow-same-origin` to isolate `/admin` — note that apps requiring `localStorage`, cookies, or same-origin credentialed fetches/ES module cross-checks should use Wildcard Preview Domain mode instead) |
 
 ### Reverse Proxy Templates
-- **Caddy** (recommended for automatic HTTPS & DNS-01 wildcards): [Caddyfile.example](Caddyfile.example) and optional DNS plugin builder [caddy-dns-tencentcloud.Dockerfile.example](caddy-dns-tencentcloud.Dockerfile.example) (swap the `--with` module for `cloudflare`, `route53`, `alidns`, etc.).
-- **Nginx** (standard VPS / 1Panel / existing Nginx): [nginx.conf.example](nginx.conf.example) — includes streaming uploads (`proxy_request_buffering off`), large upload body limit (`512m`), unspoofable `X-Forwarded-For` / `X-Real-IP`, and optional `/admin` CIDR restriction.
+
+Both templates default to single-domain mode. For wildcard mode enable **both** numbered sections. `Wildcard 1/2` rejects primary-host `/w` and `/w/*` requests, and `Wildcard 2/2` forwards the preview hostname. Check with a real, short-lived preview on a test instance. An invented token returns 404 even if isolation is misconfigured. Keep preview hostnames, request URLs and OIDC query parameters out of logs, including upstream tunnel and CDN logs.
+
+Private DNS and VPN deployments work if clients can resolve and reach the service and trust its HTTPS certificate. Only loopback can use HTTP. Forwarded headers are trusted from loopback by default. When setting `DROPLANE_TRUSTED_PROXY_CIDRS`, list the actual peers and have the last trusted proxy replace incoming forwarding headers.
+
+- **Caddy** (recommended for automatic HTTPS & DNS-01 wildcards): [Caddyfile.example](Caddyfile.example). Stock distro `caddy` (e.g. `apt install caddy`) handles single-domain HTTP-01 TLS out of the box; for wildcard `*.p.example.com` DNS-01 TLS, build Caddy with your DNS plugin via `xcaddy` or the optional Docker builder [caddy-dns-tencentcloud.Dockerfile.example](caddy-dns-tencentcloud.Dockerfile.example) (swap the `--with` module for `cloudflare`, `route53`, `alidns`, etc.).
+- **Nginx** (standard VPS / 1Panel / existing Nginx): [nginx.conf.example](nginx.conf.example) — includes streaming uploads (`proxy_request_buffering off`), large upload body limit (`512m`), forwarding headers set from `$remote_addr`, and optional `/admin` CIDR restriction.
 - **Cloudflare Tunnel / Tailscale Funnel / Traefik**: Point the tunnel/router target to `http://127.0.0.1:8090`, set `DROPLANE_BASE_URL=https://drop.example.com`, set `DROPLANE_TRUST_PROXY=true` (and set `DROPLANE_TRUSTED_PROXY_CIDRS` to your proxy peer IP/CIDR if the proxy connects over a non-loopback interface such as a Docker bridge), and leave `DROPLANE_PREVIEW_DOMAIN` empty for single-domain mode (or configure a wildcard route for `*.p.example.com`).
 
 > **iOS OTA requirement**: iOS `itms-services://` Ad-Hoc installs require a publicly trusted HTTPS certificate on `DROPLANE_BASE_URL`.
@@ -72,32 +82,91 @@ Droplane separates **CLI / CI automation tokens** (`DROPLANE_ADMIN_TOKEN`, `DROP
 | **3. Enforced OIDC SSO-Only** | Yes | Yes | Set `DROPLANE_OIDC_*` + `DROPLANE_OIDC_ALLOWED_GROUPS` + `DROPLANE_ADMIN_OIDC_ONLY=true`. Server-side disables local password login, token web login, online local account edits, and revokes non-OIDC sessions. Emergency recovery uses offline host CLI only. |
 | **4. Network-Restricted `/admin`** | **No** (VPN/Tailnet/LAN only) | Optional | Uncomment the `/admin` IP/CIDR allowlist block in [Caddyfile.example](Caddyfile.example) or [nginx.conf.example](nginx.conf.example); pair with Standalone 2FA, OIDC, or Admin Token inside your private network. |
 
+A token login skips TOTP. Keep the bootstrap console private, test another sign-in method in a separate browser, then disable token web login. Doing so in the console revokes all token-based web sessions immediately. Restarting with the environment override set to false, or with a different admin token, also revokes them. The first upgrade to a build with this check discards older unbound token sessions. The web login switch leaves bearer API access intact.
+
+Set a separate `DROPLANE_DATA_ENCRYPTION_KEY` before enrolling TOTP. For an existing installation using the default key, set the independent key while retaining the old admin token, restart, and verify a new TOTP login before rotating the token. Keep the matching key for each backup. Losing it can require offline 2FA recovery.
+
 See [oidc-authentik.md](oidc-authentik.md) for complete TOTP 2FA, authentik, Authelia, Keycloak, and Pocket ID setup guides.
 
 ---
 
-## 4. Operations: Preflight, Upgrades, Backup & Emergency Recovery
+<a id="signing"></a>
 
-- **Remote host preflight (read-only)**:
-  ```bash
-  bash deploy/preflight.sh user@your-vps drop.example.com probe.p.example.com
-  ```
-- **Zero-downtime binary upgrade (systemd)**: place the new binary in `/opt/droplane/releases/<tag>/droplane`, switch symlink `/opt/droplane/current`, and run `systemctl restart droplane.service`. SQLite migrations run automatically on startup.
-- **Backup (encrypted & access-controlled)**: `droplane.db` contains release tokens and encrypted TOTP seeds (protected by `DROPLANE_DATA_ENCRYPTION_KEY` or `DROPLANE_ADMIN_TOKEN`), while `/etc/droplane/env` (or `.env`) holds the root keys. Always back them up **separately** with strict `0600` permissions and independent encryption, and securely shred expired backup copies:
-  ```bash
-  umask 077
-  sqlite3 /var/lib/droplane/droplane.db ".backup /var/backups/droplane/droplane-$(date -u +%Y%m%d).db"
-  # Encrypt backup with an offline key stored separately from /etc/droplane/env (e.g. age or gpg), then remove plaintext .db
-  # age -r "<recipient-pubkey>" -o /var/backups/droplane/droplane.db.age /var/backups/droplane/droplane-YYYYMMDD.db && rm -f /var/backups/droplane/droplane-YYYYMMDD.db
-  ```
-  Artifact files under `/var/lib/droplane/artifacts/` are ephemeral by TTL.
-- **Offline admin recovery** (lost 2FA device or forgotten standalone password):
+## 4. iOS signing and distribution controls
+
+Prefer local signing on a controlled build machine. For [Ad-Hoc distribution](https://developer.apple.com/help/account/provisioning-profiles/create-an-ad-hoc-provisioning-profile/) the profile needs the matching App ID, a distribution certificate and registered devices. TestFlight invite registration alone does not upload a build or complete Apple's external testing process.
+
+- Server-side signing is optional. The stock container lacks `zsign` and signing credentials. A signing host needs trusted tools, restricted host access, read-only credentials outside the data directory and a plan for certificate expiry or compromise.
+- By default the **admin API token** and **sign tokens** can request signing. Upload tokens cannot. Set `DROPLANE_ZSIGN_REQUIRE_SIGN_TOKEN=true` to exclude admins from signing. Without a dedicated token this disables all remote signing requests. Give each CI project its own scoped token. For a signing job, set `DROPLANE_SIGN_TOKENS=my-app:<unique-secret>`, `DROPLANE_ZSIGN_APP_BUNDLES=my-app=com.example.myapp` and `DROPLANE_ZSIGN_ALLOWED_TEAM_IDS=<team-id>`. The client receives just the secret. These extra restrictions are optional, so review startup warnings before accepting uploads. A role's `can_resign` flag indicates permission only.
+- The configured files must be readable, nonempty regular files up to 8 MiB each. Symlinks are rejected. Use mode `0400` or `0600` for the service user's private key or .p12. Group and other users must have no write access to the profile and public certificate. A failed material check warns on startup and blocks re-signing while downloads continue. Profile and certificate time checks do not establish Apple trust, revocation status or build provenance.
+- Set `DROPLANE_ALLOW_TROLLSTORE=false` if this channel is outside your policy. It defaults to true for compatibility. The server refuses new releases declared as `ios-trollstore` and new groups containing them for all roles. Existing links retain their expiry and must be revoked separately. The switch does not inspect arbitrary uploads. Consult [upstream device support](https://github.com/opa334/TrollStore#supported-versions) and your team's policies. Browsers cannot reliably identify 16.7 RC build 20H18 or detect an installed app.
+
+<a id="releases"></a>
+
+## 5. Builds and releases
+
+Run `make dist` on a trusted checkout with Go 1.27.5 or later. This builds three binaries with CGO disabled and embeds a version and commit. An untagged build defaults to `0.1.0-dev`. The commit gets a `-dirty` suffix for tracked local changes. For Compose builds set `DROPLANE_BUILD_COMMIT` and optionally `DROPLANE_BUILD_VERSION` before building. Without metadata the image reports a development version and `docker`.
+
+The [CI workflow](../.github/workflows/ci.yml) tests pull requests, main pushes and version tags. Successful pushes retain binaries and `SHA256SUMS` as Actions artifacts for 14 days. A stable `vMAJOR.MINOR.PATCH` tag also stages a **draft** GitHub Release. Protect version tags, review the commit, assets and release notes, and publish manually. No public image is pushed. Check [Releases](https://github.com/talisk/droplane/releases) for published versions.
+
+Download the checksums and binary from a trusted release, then verify before running. A checksum detects a changed file but cannot establish the identity of whoever published both files.
+
+```bash
+cd dist  # or the download directory
+# Linux, for a single downloaded binary
+grep '  droplane-linux-amd64$' SHA256SUMS | sha256sum -c -
+chmod +x droplane-linux-amd64
+./droplane-linux-amd64 version
+# macOS arm64 alternative
+# grep '  droplane-darwin-arm64$' SHA256SUMS | shasum -a 256 -c -
+```
+
+<a id="operations"></a>
+
+## 6. Preflight, upgrades and recovery
+
+### Before exposure
+
+```bash
+bash deploy/preflight.sh --check-env .env  # or /etc/droplane/env
+bash deploy/preflight.sh user@your-vps drop.example.com probe.p.example.com
+```
+
+The local check reads literal `KEY=value` assignments without executing them. Exit 0 means no warnings, 1 means review warnings, and 2 means a usage or input error. Verify Compose overrides, the stored login policy, TOTP and proxy ACLs separately. The SSH check reports host conditions and looks up DNS from the invoking machine. It accepts `SSH_OPTS` for connection settings.
+
+### Back up and rehearse recovery
+
+Use [backup.sh](backup.sh) with Bash, SQLite CLI, age and the standard `link` utility. Generate the age identity on a separate recovery machine. Give only its public recipient to the server. Choose a trusted temporary volume with room for the database and SQLite working files. The private temporary directory holds plaintext until cleanup. The destination must already exist and support hard links.
+
+```bash
+# On the backup host with local access to the data volume, as the service user
+umask 077
+backup="/var/backups/droplane/droplane-$(date -u +%Y%m%dT%H%M%SZ).db.age"
+bash deploy/backup.sh create /var/lib/droplane/droplane.db "$backup" "$AGE_RECIPIENT"
+
+# On an isolated recovery machine with the encrypted file and offline identity
+bash deploy/backup.sh verify "$backup" /secure/backup-identity.txt
+```
+
+The tool takes an online SQLite snapshot, strips web sessions and pending 2FA challenges from the copy, checks integrity and writes an encrypted file without overwriting an existing backup. Verification decrypts to temporary storage, checks the schema, integrity and absence of sessions and challenges, then cleans up. Schedule creation and copy ciphertext off-host using your backup system. Test decryption regularly.
+
+**Scope** Only the database is included. Back up the environment and encryption keys separately under independent protection. To preserve working links, stop writes and GC by stopping the service, then take a matching database backup and an encrypted snapshot of `artifacts/`. For Docker use the actual persistent volume. Keep the signing material under separate controls.
+
+**Recovery drill** Start with a new, private data directory on an isolated host. After verification, run `umask 077` and `age -d -i /secure/backup-identity.txt -o /new/data/droplane.db "$backup"` as the service user. Restore the matching `artifacts/` and key configuration. Never reuse another database's WAL or SHM files. Start the matching binary with external traffic and notifications disabled. Check health, TOTP login and a known download. Reconcile revocations, account changes and consumed recovery codes since the snapshot before exposing traffic. Preserve the old volume until checks pass.
+
+### Upgrade and rollback
+
+Plan a short maintenance window. Record the current binary version and take a verified backup first. Install the replacement under `/opt/droplane/releases/<tag>/droplane`, update `/opt/droplane/current` and restart `droplane.service`. Check `droplane version`, `/healthz`, login and a test download. Startup may migrate SQLite. Switch back to the previous binary only if the schema remains compatible, otherwise restore the matching snapshot into a fresh directory and account for any writes after it.
+
+### Account recovery and maintenance
+
+- **Offline admin recovery** (lost 2FA device or forgotten standalone password — always run as the `droplane` user on systemd hosts so SQLite WAL/SHM ownership stays `droplane:droplane`):
   ```bash
   # Disable 2FA and revoke active web sessions
-  droplane admin reset-2fa --data-dir /var/lib/droplane
+  sudo -u droplane droplane admin reset-2fa --data-dir /var/lib/droplane
 
-  # Reset standalone password from stdin and revoke active web sessions
-  printf '%s\n' 'NewStrongPasswordHere' | droplane admin reset-password --data-dir /var/lib/droplane --username admin
+  # Enter a new password at the terminal prompt and revoke active web sessions
+  sudo -u droplane droplane admin reset-password --data-dir /var/lib/droplane --username admin
   ```
   *(In Docker: `docker exec -i droplane droplane admin reset-2fa --data-dir /data`)*
 - **Pinned build inputs & CI updates**: `Dockerfile` base images are pinned by multi-arch digest and `.github/workflows/ci.yml` pins GitHub Actions by full commit SHA plus `govulncheck` and `gitleaks` by explicit module version. When upgrading base images, Actions, or Go versions, verify the new upstream digest/SHA, run `go mod verify`, `go test -race ./...`, `govulncheck`, and `gitleaks`, and record the updated versions in the release commit.

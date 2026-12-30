@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*.*.*']
   pull_request:
 
 permissions:
@@ -17,6 +18,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
@@ -27,12 +29,57 @@ jobs:
         run: go vet ./...
       - name: Test with race detector
         run: go test -race -v ./...
+      - name: Check deployment helpers and preview routing
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends age sqlite3
+          bash deploy/preflight_test.sh
+          bash deploy/backup_test.sh
+          node --test internal/server/group_routing_test.cjs
       - name: Vulnerability scan
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - name: Secret scan
         run: go run github.com/zricethezav/gitleaks/v8@v8.30.1 git --log-opts=HEAD --redact=100 --no-banner .
-      - name: Cross-compile release targets
+      - name: Build and verify distribution
         run: |
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o bin/droplane-linux-amd64 ./cmd/droplane
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o bin/droplane-linux-arm64 ./cmd/droplane
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o bin/droplane-darwin-arm64 ./cmd/droplane
+          version=0.1.0-dev
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "Expected vMAJOR.MINOR.PATCH"; exit 1; }
+            version="$GITHUB_REF_NAME"
+          fi
+          make dist VERSION="$version" COMMIT="$GITHUB_SHA"
+          cd dist
+          sha256sum -c SHA256SUMS
+          test "$(./droplane-linux-amd64 version)" = "droplane $version ($GITHUB_SHA, linux/amd64)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push'
+        with:
+          name: droplane-${{ github.sha }}
+          path: |
+            dist/droplane-linux-amd64
+            dist/droplane-linux-arm64
+            dist/droplane-darwin-arm64
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+  draft-release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: test-and-build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: droplane-${{ github.sha }}
+          path: dist
+      - name: Stage verified binaries for maintainer review
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c SHA256SUMS
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes \
+            droplane-linux-amd64 droplane-linux-arm64 droplane-darwin-arm64 SHA256SUMS
