@@ -170,9 +170,23 @@ func (s *Server) lookupActiveGroup(w http.ResponseWriter, r *http.Request, rawTo
 	}
 
 	var items []groupReleaseView
+	allRevoked, allExpired := len(grp.ReleaseTokens) > 0, len(grp.ReleaseTokens) > 0
 	for _, tok := range grp.ReleaseTokens {
 		rel, err := s.store.Get(r.Context(), tok)
-		if err != nil || !rel.IsActive(now) {
+		if errors.Is(err, store.ErrNotFound) {
+			allRevoked, allExpired = false, false
+			continue
+		}
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return nil, nil, false
+		}
+		if !rel.IsActive(now) {
+			if rel.RevokedAt != nil {
+				allExpired = false
+			} else {
+				allRevoked = false
+			}
 			continue
 		}
 		items = append(items, s.makeReleaseView(rel, true))
@@ -183,7 +197,7 @@ func (s *Server) lookupActiveGroup(w http.ResponseWriter, r *http.Request, rawTo
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusGone)
 			_ = s.tmpl.ExecuteTemplate(w, "gone.html", map[string]any{
-				"Revoked": true,
+				"Revoked": allRevoked, "Unavailable": !allExpired && !allRevoked,
 			})
 		} else {
 			http.Error(w, "all releases in group expired or revoked", http.StatusGone)
@@ -496,14 +510,6 @@ func (s *Server) serveWebPreview(w http.ResponseWriter, r *http.Request, rawToke
 		}
 	}
 	http.NotFound(w, r)
-}
-
-func isWithinDir(baseDir, target string) bool {
-	rel, err := filepath.Rel(baseDir, target)
-	if err != nil {
-		return false
-	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func hasStaticAssetExt(p string) bool {

@@ -30,6 +30,11 @@ import (
 	"github.com/talisk/droplane/internal/model"
 )
 
+const (
+	testAdminToken  = "admin-secret-token-test-0123456789"
+	testUploadToken = "upload-only-token-test-0123456789"
+)
+
 func newTestServer(t *testing.T, customize func(*Config)) (*Server, *time.Time) {
 	t.Helper()
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
@@ -38,8 +43,8 @@ func newTestServer(t *testing.T, customize func(*Config)) (*Server, *time.Time) 
 		BaseURL:           "https://drop.example.com",
 		PreviewDomain:     "p.example.com",
 		DataDir:           t.TempDir(),
-		AdminToken:        "admin-secret-token-0123456789",
-		UploadTokens:      []string{"upload-only-token-0123456789"},
+		AdminToken:        testAdminToken,
+		UploadTokens:      []string{testUploadToken},
 		DefaultTTL:        7 * 24 * time.Hour,
 		MaxUploadBytes:    50 << 20,
 		MaxWebExtractSize: 20 << 20,
@@ -241,7 +246,7 @@ func TestSecurityAndAuthBoundaries(t *testing.T) {
 
 	// Upload-only token cannot list or access stats.
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/releases", nil)
-	req.Header.Set("Authorization", "Bearer upload-only-token-0123456789")
+	req.Header.Set("Authorization", "Bearer "+testUploadToken)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
@@ -253,7 +258,7 @@ func TestSecurityAndAuthBoundaries(t *testing.T) {
 		"app":"demo","kind":"ios-testflight","version":"1.0","external_url":"https://testflight.apple.com/join/ABCD1234"
 	}`))
 	tfReq.Header.Set("Content-Type", "application/json")
-	tfReq.Header.Set("Authorization", "Bearer upload-only-token-0123456789")
+	tfReq.Header.Set("Authorization", "Bearer "+testUploadToken)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, tfReq)
 	if rec.Code != http.StatusCreated {
@@ -269,7 +274,7 @@ func TestWebPreviewSubdomainSPASecurityAndLifecycle(t *testing.T) {
 		"index.html":    []byte("ok"),
 		"../../evil.sh": []byte("rm -rf /"),
 	})
-	rec := multipartUpload(t, srv, "admin-secret-token-0123456789", map[string]string{
+	rec := multipartUpload(t, srv, testAdminToken, map[string]string{
 		"app": "web-app", "kind": "web",
 	}, "site.zip", evilZip)
 	if rec.Code != http.StatusBadRequest {
@@ -281,7 +286,7 @@ func TestWebPreviewSubdomainSPASecurityAndLifecycle(t *testing.T) {
 		"dist/index.html":    []byte("<!doctype html><h1>SPA Home</h1>"),
 		"dist/assets/app.js": []byte("window.ok=1;"),
 	})
-	rec = multipartUpload(t, srv, "admin-secret-token-0123456789", map[string]string{
+	rec = multipartUpload(t, srv, testAdminToken, map[string]string{
 		"app": "web-app", "kind": "web", "ttl": "2h", "notes": "hello preview",
 	}, "dist.zip", siteZip)
 	if rec.Code != http.StatusCreated {
@@ -362,7 +367,7 @@ func TestWebPreviewSubdomainSPASecurityAndLifecycle(t *testing.T) {
 	}
 
 	gcReq := httptest.NewRequest(http.MethodPost, "/api/v1/gc", nil)
-	gcReq.Header.Set("Authorization", "Bearer admin-secret-token-0123456789")
+	gcReq.Header.Set("Authorization", "Bearer "+testAdminToken)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, gcReq)
 	if rec.Code != http.StatusOK {
@@ -386,7 +391,7 @@ func TestAllMobileModes_Android_AdHoc_TrollStore_TestFlight(t *testing.T) {
 	})
 
 	// 1. iOS Ad-Hoc
-	adhocRec := multipartUpload(t, srv, "admin-secret-token-0123456789", map[string]string{
+	adhocRec := multipartUpload(t, srv, testAdminToken, map[string]string{
 		"app": "my-ios", "kind": "ios-adhoc", "notes": "AdHoc build",
 	}, "MyApp.ipa", makeSyntheticIPA(t, true))
 	if adhocRec.Code != http.StatusCreated {
@@ -432,7 +437,7 @@ func TestAllMobileModes_Android_AdHoc_TrollStore_TestFlight(t *testing.T) {
 	}
 
 	// 2. iOS TrollStore
-	trollRec := multipartUpload(t, srv, "admin-secret-token-0123456789", map[string]string{
+	trollRec := multipartUpload(t, srv, testAdminToken, map[string]string{
 		"app": "my-ios", "kind": "ios-trollstore",
 	}, "MyApp.tipa", makeSyntheticIPA(t, false))
 	if trollRec.Code != http.StatusCreated {
@@ -462,7 +467,7 @@ func TestAllMobileModes_Android_AdHoc_TrollStore_TestFlight(t *testing.T) {
 		"META-INF/CERT.SF":     []byte("Signature-Version: 1.0\r\n"),
 		"META-INF/CERT.RSA":    []byte("sig"),
 	})
-	apkRec := multipartUpload(t, srv, "admin-secret-token-0123456789", map[string]string{
+	apkRec := multipartUpload(t, srv, testAdminToken, map[string]string{
 		"app": "my-android", "kind": "android", "version": "3.0.1", "build_number": "301", "bundle_id": "com.example.android",
 	}, "app-release.apk", apkBytes)
 	if apkRec.Code != http.StatusCreated {
@@ -482,7 +487,7 @@ func TestAllMobileModes_Android_AdHoc_TrollStore_TestFlight(t *testing.T) {
 		"external_url":"https://testflight.apple.com/join/XyZ98765"
 	}`))
 	tfReq.Header.Set("Content-Type", "application/json")
-	tfReq.Header.Set("Authorization", "Bearer admin-secret-token-0123456789")
+	tfReq.Header.Set("Authorization", "Bearer "+testAdminToken)
 	tfRec := httptest.NewRecorder()
 	srv.ServeHTTP(tfRec, tfReq)
 	if tfRec.Code != http.StatusCreated {
@@ -498,7 +503,7 @@ func TestAllMobileModes_Android_AdHoc_TrollStore_TestFlight(t *testing.T) {
 
 	// Revoke AdHoc release -> immediately 410 Gone
 	delReq := httptest.NewRequest(http.MethodDelete, "/api/v1/releases/"+adhoc.Token, nil)
-	delReq.Header.Set("Authorization", "Bearer admin-secret-token-0123456789")
+	delReq.Header.Set("Authorization", "Bearer "+testAdminToken)
 	delRec := httptest.NewRecorder()
 	srv.ServeHTTP(delRec, delReq)
 	if delRec.Code != http.StatusOK {
@@ -529,7 +534,7 @@ func TestAdminSessionAndStorageQuota(t *testing.T) {
 	bigZip := makeZipBytes(t, map[string][]byte{
 		"index.html": bytes.Repeat([]byte("X"), 1024),
 	})
-	rec := multipartUpload(t, srv, "admin-secret-token-0123456789", map[string]string{
+	rec := multipartUpload(t, srv, testAdminToken, map[string]string{
 		"app": "quota-test", "kind": "web",
 	}, "site.zip", bigZip)
 	if rec.Code != http.StatusInsufficientStorage {
@@ -537,7 +542,7 @@ func TestAdminSessionAndStorageQuota(t *testing.T) {
 	}
 
 	// Admin UI login flow
-	loginForm := url.Values{"token": {"admin-secret-token-0123456789"}}
+	loginForm := url.Values{"token": {testAdminToken}}
 	loginReq := httptest.NewRequest(http.MethodPost, "/admin/login", strings.NewReader(loginForm.Encode()))
 	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	loginRec := httptest.NewRecorder()
@@ -546,7 +551,7 @@ func TestAdminSessionAndStorageQuota(t *testing.T) {
 		t.Fatalf("expected 303 on admin login, got %d", loginRec.Code)
 	}
 	cookies := loginRec.Result().Cookies()
-	if len(cookies) == 0 || cookies[0].Name != "droplane_admin" || !cookies[0].HttpOnly {
+	if len(cookies) == 0 || cookies[0].Name != cookieAdminSession || !cookies[0].HttpOnly {
 		t.Fatalf("expected HttpOnly droplane_admin cookie, got %+v", cookies)
 	}
 
@@ -566,7 +571,7 @@ func TestAdminSessionAndStorageQuota(t *testing.T) {
 		BaseURL:       "https://p.example.com",
 		PreviewDomain: "p.example.com",
 		DataDir:       t.TempDir(),
-		AdminToken:    "admin-secret-token-0123456789",
+		AdminToken:    testAdminToken,
 	}
 	if err := badCfg.Validate(); err == nil {
 		t.Fatal("expected Config.Validate to reject overlapping BaseURL and PreviewDomain")
@@ -578,7 +583,7 @@ func TestMultiPlatformReleaseGroupAndOSRouting(t *testing.T) {
 
 	// Upload Web + Android + iOS Ad-Hoc + iOS TrollStore silently
 	siteZip := makeZipBytes(t, map[string][]byte{"index.html": []byte("<h1>Web</h1>")})
-	wRec := multipartUpload(t, srv, "upload-only-token-0123456789", map[string]string{
+	wRec := multipartUpload(t, srv, testUploadToken, map[string]string{
 		"app": "omni", "kind": "web", "silent": "true",
 	}, "site.zip", siteZip)
 	if wRec.Code != http.StatusCreated {
@@ -587,7 +592,7 @@ func TestMultiPlatformReleaseGroupAndOSRouting(t *testing.T) {
 	var wRel model.ReleaseResponse
 	_ = json.Unmarshal(wRec.Body.Bytes(), &wRel)
 
-	adhocRec := multipartUpload(t, srv, "upload-only-token-0123456789", map[string]string{
+	adhocRec := multipartUpload(t, srv, testUploadToken, map[string]string{
 		"app": "omni", "kind": "ios-adhoc", "silent": "true",
 	}, "Omni.ipa", makeSyntheticIPA(t, true))
 	if adhocRec.Code != http.StatusCreated {
@@ -596,7 +601,7 @@ func TestMultiPlatformReleaseGroupAndOSRouting(t *testing.T) {
 	var adhocRel model.ReleaseResponse
 	_ = json.Unmarshal(adhocRec.Body.Bytes(), &adhocRel)
 
-	trollRec := multipartUpload(t, srv, "upload-only-token-0123456789", map[string]string{
+	trollRec := multipartUpload(t, srv, testUploadToken, map[string]string{
 		"app": "omni", "kind": "ios-trollstore", "silent": "true",
 	}, "Omni.tipa", makeSyntheticIPA(t, false))
 	if trollRec.Code != http.StatusCreated {
@@ -615,7 +620,7 @@ func TestMultiPlatformReleaseGroupAndOSRouting(t *testing.T) {
 	})
 	gReq := httptest.NewRequest(http.MethodPost, "/api/v1/groups", bytes.NewReader(grpPayload))
 	gReq.Header.Set("Content-Type", "application/json")
-	gReq.Header.Set("Authorization", "Bearer upload-only-token-0123456789")
+	gReq.Header.Set("Authorization", "Bearer "+testUploadToken)
 	gRec := httptest.NewRecorder()
 	srv.ServeHTTP(gRec, gReq)
 	if gRec.Code != http.StatusCreated {
@@ -661,7 +666,7 @@ func TestMultiPlatformReleaseGroupAndOSRouting(t *testing.T) {
 
 	// Revoke group with revoke_releases=1 -> group & children return 410 Gone
 	delReq := httptest.NewRequest(http.MethodDelete, "/api/v1/groups/"+grp.Token+"?revoke_releases=1", nil)
-	delReq.Header.Set("Authorization", "Bearer admin-secret-token-0123456789")
+	delReq.Header.Set("Authorization", "Bearer "+testAdminToken)
 	delRec := httptest.NewRecorder()
 	srv.ServeHTTP(delRec, delReq)
 	if delRec.Code != http.StatusOK {
@@ -688,7 +693,7 @@ func TestAdminConsoleInventoryAndCleanupFlows(t *testing.T) {
 	uploadWeb := func(app, version, notes string) model.ReleaseResponse {
 		t.Helper()
 		z := makeZipBytes(t, map[string][]byte{"index.html": []byte("<h1>" + app + " " + version + "</h1>")})
-		rec := multipartUpload(t, srv, "admin-secret-token-0123456789", map[string]string{
+		rec := multipartUpload(t, srv, testAdminToken, map[string]string{
 			"app": app, "kind": "web", "version": version, "notes": notes, "silent": "true",
 		}, "dist.zip", z)
 		if rec.Code != http.StatusCreated {
@@ -711,7 +716,7 @@ func TestAdminConsoleInventoryAndCleanupFlows(t *testing.T) {
 		"META-INF/CERT.SF":     []byte("Signature-Version: 1.0\r\n"),
 		"META-INF/CERT.RSA":    []byte("sig"),
 	})
-	apkRec := multipartUpload(t, srv, "admin-secret-token-0123456789", map[string]string{
+	apkRec := multipartUpload(t, srv, testAdminToken, map[string]string{
 		"app": "alpha", "kind": "android", "version": "1.2.0", "silent": "true",
 	}, "alpha.apk", apkBytes)
 	if apkRec.Code != http.StatusCreated {
@@ -730,7 +735,7 @@ func TestAdminConsoleInventoryAndCleanupFlows(t *testing.T) {
 	})
 	gReq := httptest.NewRequest(http.MethodPost, "/api/v1/groups", bytes.NewReader(grpPayload))
 	gReq.Header.Set("Content-Type", "application/json")
-	gReq.Header.Set("Authorization", "Bearer admin-secret-token-0123456789")
+	gReq.Header.Set("Authorization", "Bearer "+testAdminToken)
 	gRec := httptest.NewRecorder()
 	srv.ServeHTTP(gRec, gReq)
 	if gRec.Code != http.StatusCreated {
@@ -760,7 +765,7 @@ func TestAdminConsoleInventoryAndCleanupFlows(t *testing.T) {
 	// Upload-only token cannot call admin prune/purge APIs.
 	for _, path := range []string{"/api/v1/prune", "/api/v1/purge-closed"} {
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"keep":1}`))
-		req.Header.Set("Authorization", "Bearer upload-only-token-0123456789")
+		req.Header.Set("Authorization", "Bearer "+testUploadToken)
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {
@@ -769,7 +774,7 @@ func TestAdminConsoleInventoryAndCleanupFlows(t *testing.T) {
 	}
 
 	// Admin login
-	loginForm := url.Values{"token": {"admin-secret-token-0123456789"}}
+	loginForm := url.Values{"token": {testAdminToken}}
 	loginReq := httptest.NewRequest(http.MethodPost, "/admin/login", strings.NewReader(loginForm.Encode()))
 	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	loginRec := httptest.NewRecorder()
@@ -864,7 +869,7 @@ func TestAdminConsoleInventoryAndCleanupFlows(t *testing.T) {
 
 	// Verify enhanced GET /api/v1/stats reports orphan dir before purge
 	statsReq := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
-	statsReq.Header.Set("Authorization", "Bearer admin-secret-token-0123456789")
+	statsReq.Header.Set("Authorization", "Bearer "+testAdminToken)
 	statsRec := httptest.NewRecorder()
 	srv.ServeHTTP(statsRec, statsReq)
 	if statsRec.Code != http.StatusOK || !strings.Contains(statsRec.Body.String(), `"reclaimable_dirs":1`) {
@@ -893,7 +898,7 @@ func TestAdminConsoleInventoryAndCleanupFlows(t *testing.T) {
 	c1 := uploadWeb("gamma", "1.0", "old")
 	_ = uploadWeb("gamma", "2.0", "new")
 	apiPrune := httptest.NewRequest(http.MethodPost, "/api/v1/prune", strings.NewReader(`{"app":"gamma","keep":1}`))
-	apiPrune.Header.Set("Authorization", "Bearer admin-secret-token-0123456789")
+	apiPrune.Header.Set("Authorization", "Bearer "+testAdminToken)
 	apiPruneRec := httptest.NewRecorder()
 	srv.ServeHTTP(apiPruneRec, apiPrune)
 	if apiPruneRec.Code != http.StatusOK || !strings.Contains(apiPruneRec.Body.String(), `"revoked":1`) {
@@ -904,7 +909,7 @@ func TestAdminConsoleInventoryAndCleanupFlows(t *testing.T) {
 	}
 
 	apiPurge := httptest.NewRequest(http.MethodPost, "/api/v1/purge-closed", nil)
-	apiPurge.Header.Set("Authorization", "Bearer admin-secret-token-0123456789")
+	apiPurge.Header.Set("Authorization", "Bearer "+testAdminToken)
 	apiPurgeRec := httptest.NewRecorder()
 	srv.ServeHTTP(apiPurgeRec, apiPurge)
 	if apiPurgeRec.Code != http.StatusOK || !strings.Contains(apiPurgeRec.Body.String(), `"deleted_releases":1`) {
@@ -1008,10 +1013,10 @@ func TestAdminStandaloneAuth2FAAndOIDCFlows(t *testing.T) {
 
 	// 1. Initial login via admin token to bootstrap standalone account & 2FA in /admin/security.
 	loginRec := httptest.NewRecorder()
-	loginReq := httptest.NewRequest(http.MethodPost, "/admin/login", strings.NewReader("mode=token&token=admin-secret-token-0123456789"))
+	loginReq := httptest.NewRequest(http.MethodPost, "/admin/login", strings.NewReader("mode=token&token="+testAdminToken))
 	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	srv.ServeHTTP(loginRec, loginReq)
-	tokCookie := findCookie(loginRec.Result().Cookies(), "droplane_admin")
+	tokCookie := findCookie(loginRec.Result().Cookies(), cookieAdminSession)
 	if tokCookie == nil {
 		t.Fatal("expected admin session cookie after token login")
 	}
@@ -1047,12 +1052,12 @@ func TestAdminStandaloneAuth2FAAndOIDCFlows(t *testing.T) {
 	beginReq.AddCookie(tokCookie)
 	beginRec := httptest.NewRecorder()
 	srv.ServeHTTP(beginRec, beginReq)
-	setupCookie := findCookie(beginRec.Result().Cookies(), "droplane_2fa_setup")
+	setupCookie := findCookie(beginRec.Result().Cookies(), cookie2FASetup)
 	if setupCookie == nil {
 		t.Fatal("expected droplane_2fa_setup cookie on 2fa/begin")
 	}
 	var setupPayload pending2FASetup
-	if err := auth.OpenJSON(srv.cfg.AdminToken, "admin-2fa-setup", setupCookie.Value, *now, &setupPayload); err != nil {
+	if err := auth.OpenJSON(srv.cookieKey, "admin-2fa-setup", setupCookie.Value, *now, &setupPayload); err != nil {
 		t.Fatalf("open setup cookie: %v", err)
 	}
 	totpCode, _, err := auth.GenerateTOTPCode(setupPayload.Secret, *now)
@@ -1067,7 +1072,7 @@ func TestAdminStandaloneAuth2FAAndOIDCFlows(t *testing.T) {
 	confirmReq.AddCookie(setupCookie)
 	confirmRec := httptest.NewRecorder()
 	srv.ServeHTTP(confirmRec, confirmReq)
-	rcFlashCookie := findCookie(confirmRec.Result().Cookies(), "droplane_rc_flash")
+	rcFlashCookie := findCookie(confirmRec.Result().Cookies(), cookieRecoveryFlash)
 	if rcFlashCookie == nil {
 		t.Fatalf("expected recovery flash cookie after 2fa confirm, loc=%s", confirmRec.Header().Get("Location"))
 	}
@@ -1077,7 +1082,7 @@ func TestAdminStandaloneAuth2FAAndOIDCFlows(t *testing.T) {
 	rcPageReq.AddCookie(rcFlashCookie)
 	rcPageRec := httptest.NewRecorder()
 	srv.ServeHTTP(rcPageRec, rcPageReq)
-	rcRe := regexp.MustCompile(`<div class="recovery-code">([A-Z0-9]{4}-[A-Z0-9]{4})</div>`)
+	rcRe := regexp.MustCompile(`<div class="recovery-code">([A-Z0-9]{4}(?:-[A-Z0-9]{4}){3})</div>`)
 	rcMatches := rcRe.FindAllStringSubmatch(rcPageRec.Body.String(), -1)
 	if len(rcMatches) != 8 {
 		t.Fatalf("expected 8 one-time recovery codes rendered, got %d", len(rcMatches))
@@ -1094,18 +1099,18 @@ func TestAdminStandaloneAuth2FAAndOIDCFlows(t *testing.T) {
 		t.Fatalf("disable token login failed: %d", disableTokRec.Code)
 	}
 	cleared := disableTokRec.Result().Cookies()
-	if len(cleared) != 1 || cleared[0].Name != cookieAdminSession || cleared[0].MaxAge >= 0 || cleared[0].Path != "/admin" {
+	if len(cleared) != 1 || cleared[0].Name != cookieAdminSession || cleared[0].MaxAge >= 0 || cleared[0].Path != "/" {
 		t.Fatal("expected the current token cookie to be cleared")
 	}
 	if _, ok := srv.currentAdminSession(disableTokReq); ok {
 		t.Fatal("old token login cookie still grants a session after disabling web login")
 	}
 
-	blockedTokReq := httptest.NewRequest(http.MethodPost, "/admin/login", strings.NewReader("mode=token&token=admin-secret-token-0123456789"))
+	blockedTokReq := httptest.NewRequest(http.MethodPost, "/admin/login", strings.NewReader("mode=token&token="+testAdminToken))
 	blockedTokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	blockedTokRec := httptest.NewRecorder()
 	srv.ServeHTTP(blockedTokRec, blockedTokReq)
-	if findCookie(blockedTokRec.Result().Cookies(), "droplane_admin") != nil {
+	if findCookie(blockedTokRec.Result().Cookies(), cookieAdminSession) != nil {
 		t.Fatal("token web login must be rejected when disabled")
 	}
 
@@ -1119,7 +1124,7 @@ func TestAdminStandaloneAuth2FAAndOIDCFlows(t *testing.T) {
 	if pwRec.Code != http.StatusSeeOther || pwRec.Header().Get("Location") != "/admin/login/2fa" {
 		t.Fatalf("expected redirect to /admin/login/2fa, got %d loc=%s", pwRec.Code, pwRec.Header().Get("Location"))
 	}
-	chCookie := findCookie(pwRec.Result().Cookies(), "droplane_2fa")
+	chCookie := findCookie(pwRec.Result().Cookies(), cookie2FAChallenge)
 	if chCookie == nil {
 		t.Fatal("expected droplane_2fa challenge cookie")
 	}
@@ -1130,7 +1135,7 @@ func TestAdminStandaloneAuth2FAAndOIDCFlows(t *testing.T) {
 	replayReq.AddCookie(chCookie)
 	replayRec := httptest.NewRecorder()
 	srv.ServeHTTP(replayRec, replayReq)
-	if findCookie(replayRec.Result().Cookies(), "droplane_admin") != nil {
+	if findCookie(replayRec.Result().Cookies(), cookieAdminSession) != nil {
 		t.Fatal("replayed TOTP code must be rejected")
 	}
 
@@ -1142,7 +1147,7 @@ func TestAdminStandaloneAuth2FAAndOIDCFlows(t *testing.T) {
 	verify2FAReq.AddCookie(chCookie)
 	verify2FARec := httptest.NewRecorder()
 	srv.ServeHTTP(verify2FARec, verify2FAReq)
-	pw2FACookie := findCookie(verify2FARec.Result().Cookies(), "droplane_admin")
+	pw2FACookie := findCookie(verify2FARec.Result().Cookies(), cookieAdminSession)
 	if pw2FACookie == nil {
 		t.Fatalf("expected admin session after valid 2FA code, loc=%s", verify2FARec.Header().Get("Location"))
 	}
@@ -1153,7 +1158,7 @@ func TestAdminStandaloneAuth2FAAndOIDCFlows(t *testing.T) {
 	reuseChReq.AddCookie(chCookie)
 	reuseChRec := httptest.NewRecorder()
 	srv.ServeHTTP(reuseChRec, reuseChReq)
-	if findCookie(reuseChRec.Result().Cookies(), "droplane_admin") != nil {
+	if findCookie(reuseChRec.Result().Cookies(), cookieAdminSession) != nil {
 		t.Fatal("consumed 2FA challenge cookie must not be reusable")
 	}
 
@@ -1164,7 +1169,7 @@ func TestAdminStandaloneAuth2FAAndOIDCFlows(t *testing.T) {
 	pwReq2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	pwRec2 := httptest.NewRecorder()
 	srv.ServeHTTP(pwRec2, pwReq2)
-	chCookie2 := findCookie(pwRec2.Result().Cookies(), "droplane_2fa")
+	chCookie2 := findCookie(pwRec2.Result().Cookies(), cookie2FAChallenge)
 	if chCookie2 == nil {
 		t.Fatal("expected second droplane_2fa challenge cookie")
 	}
@@ -1173,7 +1178,7 @@ func TestAdminStandaloneAuth2FAAndOIDCFlows(t *testing.T) {
 	recLoginReq.AddCookie(chCookie2)
 	recLoginRec := httptest.NewRecorder()
 	srv.ServeHTTP(recLoginRec, recLoginReq)
-	if findCookie(recLoginRec.Result().Cookies(), "droplane_admin") == nil {
+	if findCookie(recLoginRec.Result().Cookies(), cookieAdminSession) == nil {
 		t.Fatal("expected valid recovery code to complete 2FA login")
 	}
 
@@ -1183,7 +1188,7 @@ func TestAdminStandaloneAuth2FAAndOIDCFlows(t *testing.T) {
 	if oidcStartRec.Code != http.StatusFound {
 		t.Fatalf("expected 302 from /admin/auth/oidc/login, got %d", oidcStartRec.Code)
 	}
-	oidcStateC := findCookie(oidcStartRec.Result().Cookies(), "droplane_oidc_state")
+	oidcStateC := findCookie(oidcStartRec.Result().Cookies(), cookieOIDCState)
 	if oidcStateC == nil {
 		t.Fatal("expected droplane_oidc_state cookie")
 	}
@@ -1198,7 +1203,7 @@ func TestAdminStandaloneAuth2FAAndOIDCFlows(t *testing.T) {
 	cbReq.AddCookie(oidcStateC)
 	cbRec := httptest.NewRecorder()
 	srv.ServeHTTP(cbRec, cbReq)
-	oidcSessCookie := findCookie(cbRec.Result().Cookies(), "droplane_admin")
+	oidcSessCookie := findCookie(cbRec.Result().Cookies(), cookieAdminSession)
 	if cbRec.Code != http.StatusSeeOther || oidcSessCookie == nil {
 		t.Fatalf("expected OIDC callback login to succeed, got %d loc=%s", cbRec.Code, cbRec.Header().Get("Location"))
 	}
@@ -1218,7 +1223,7 @@ func TestAdminStandaloneAuth2FAAndOIDCFlows(t *testing.T) {
 	cbDenyReq.AddCookie(oidcStateC)
 	cbDenyRec := httptest.NewRecorder()
 	srv.ServeHTTP(cbDenyRec, cbDenyReq)
-	if findCookie(cbDenyRec.Result().Cookies(), "droplane_admin") != nil {
+	if findCookie(cbDenyRec.Result().Cookies(), cookieAdminSession) != nil {
 		t.Fatal("expected unauthorized OIDC group to be denied session")
 	}
 }
@@ -1278,7 +1283,7 @@ func TestAdminSameOriginAndReferrerPolicy(t *testing.T) {
 
 	// 3. End-to-end: authenticated session POST /admin/security/account works with real Origin
 	//    and with Origin: null + Sec-Fetch-Site: same-origin, but rejects Origin: null without Sec-Fetch-Site.
-	loginForm := url.Values{"mode": {"token"}, "token": {"admin-secret-token-0123456789"}}
+	loginForm := url.Values{"mode": {"token"}, "token": {testAdminToken}}
 	loginReq := httptest.NewRequest(http.MethodPost, "https://drop.example.com/admin/login", strings.NewReader(loginForm.Encode()))
 	loginReq.Host = "drop.example.com"
 	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -1286,7 +1291,7 @@ func TestAdminSameOriginAndReferrerPolicy(t *testing.T) {
 	loginReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	loginRec := httptest.NewRecorder()
 	srv.ServeHTTP(loginRec, loginReq)
-	sessCookie := findCookie(loginRec.Result().Cookies(), "droplane_admin")
+	sessCookie := findCookie(loginRec.Result().Cookies(), cookieAdminSession)
 	if loginRec.Code != http.StatusSeeOther || sessCookie == nil {
 		t.Fatalf("expected login 303 + session cookie, got %d", loginRec.Code)
 	}

@@ -79,7 +79,7 @@ func TestSecurity_H01_MainDomainWebPreviewDisabledAndSingleDomainSandboxed(t *te
 		"index.html":    []byte("<html><script>fetch('/admin')</script></html>"),
 		"assets/app.js": []byte("console.log('x')"),
 	})
-	rec := multipartUpload(t, srv, "admin-secret-token-0123456789", map[string]string{
+	rec := multipartUpload(t, srv, testAdminToken, map[string]string{
 		"app": "websec", "kind": "web", "silent": "true",
 	}, "site.zip", zipData)
 	if rec.Code != http.StatusCreated {
@@ -121,7 +121,7 @@ func TestSecurity_H01_MainDomainWebPreviewDisabledAndSingleDomainSandboxed(t *te
 	singleSrv, _ := newTestServer(t, func(c *Config) {
 		c.PreviewDomain = ""
 	})
-	rec2 := multipartUpload(t, singleSrv, "admin-secret-token-0123456789", map[string]string{
+	rec2 := multipartUpload(t, singleSrv, testAdminToken, map[string]string{
 		"app": "websec", "kind": "web", "silent": "true",
 	}, "site.zip", zipData)
 	if rec2.Code != http.StatusCreated {
@@ -212,8 +212,8 @@ fi
 	_ = os.WriteFile(provPath, serverProvBytes, 0o600)
 
 	const (
-		uploadTok = "upload-only-token-0123456789"
-		signTok   = "sign-scoped-token-0123456789"
+		uploadTok = testUploadToken
+		signTok   = "sign-scoped-token-test-0123456789"
 	)
 
 	t.Setenv("DROPLANE_ZSIGN_REQUIRE_SIGN_TOKEN", "true")
@@ -556,11 +556,11 @@ func TestSecurity_H05_And_M06_ConfigValidation(t *testing.T) {
 
 func TestSecurity_M01_ProjectScopedTokensAndOwnerIsolation(t *testing.T) {
 	const (
-		tokAlpha = "alpha-upload-token-0123456789"
-		tokBeta  = "beta-upload-token-01234567890"
-		tokUnsc1 = "unscoped-one-token-0123456789"
-		tokUnsc2 = "unscoped-two-token-0123456789"
-		adminTok = "admin-secret-token-0123456789"
+		tokAlpha = "alpha-upload-token-test-0123456789"
+		tokBeta  = "beta-upload-token-test-01234567890"
+		tokUnsc1 = "unscoped-one-token-test-0123456789"
+		tokUnsc2 = "unscoped-two-token-test-0123456789"
+		adminTok = testAdminToken
 	)
 
 	srv, _ := newTestServer(t, func(c *Config) {
@@ -846,7 +846,7 @@ func TestSecurity_M03_AdminOIDCOnlyEnforcedServerSide(t *testing.T) {
 	// 2. Direct POST /admin/login with legacy password OR admin token MUST be rejected without issuing a session cookie.
 	for _, form := range []url.Values{
 		{"username": {"legacyadmin"}, "password": {"LegacyLocalPassword!2026"}},
-		{"token": {"admin-secret-token-0123456789"}},
+		{"token": {testAdminToken}},
 	} {
 		req := httptest.NewRequest(http.MethodPost, "/admin/login", strings.NewReader(form.Encode()))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -1065,7 +1065,7 @@ func TestSecurity_M07_UploadMultipartResourceCaps(t *testing.T) {
 	})
 
 	// 1. Oversized form field (> 64 KiB) must return 400.
-	rec1 := multipartUpload(t, srv, "admin-secret-token-0123456789", map[string]string{
+	rec1 := multipartUpload(t, srv, testAdminToken, map[string]string{
 		"app":   "demo",
 		"kind":  "web",
 		"notes": strings.Repeat("A", 70*1024),
@@ -1083,7 +1083,7 @@ func TestSecurity_M07_UploadMultipartResourceCaps(t *testing.T) {
 	_ = mw.Close()
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/releases", &body)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	req.Header.Set("Authorization", "Bearer admin-secret-token-0123456789")
+	req.Header.Set("Authorization", "Bearer "+testAdminToken)
 	rec2 := httptest.NewRecorder()
 	srv.ServeHTTP(rec2, req)
 	if rec2.Code != http.StatusBadRequest {
@@ -1113,7 +1113,7 @@ func TestSecurity_M08_ConcurrentQuotaReservationCannotOversubscribe(t *testing.T
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			rr := multipartUpload(t, srv, "admin-secret-token-0123456789", map[string]string{
+			rr := multipartUpload(t, srv, testAdminToken, map[string]string{
 				"app": fmt.Sprintf("q%d", idx), "kind": "web", "silent": "true",
 			}, "site.zip", zipData)
 			switch rr.Code {
@@ -1153,7 +1153,7 @@ func TestSecurity_M09_InFlightUploadProtectedFromConcurrentGC(t *testing.T) {
 		gcRan.Store(true)
 	}
 
-	rec := multipartUpload(t, srv, "admin-secret-token-0123456789", map[string]string{
+	rec := multipartUpload(t, srv, testAdminToken, map[string]string{
 		"app": "raceapp", "kind": "web", "silent": "true",
 	}, "site.zip", zipData)
 	if rec.Code != http.StatusCreated {
@@ -1170,7 +1170,7 @@ func TestSecurity_M09_InFlightUploadProtectedFromConcurrentGC(t *testing.T) {
 		ListenAddr: "127.0.0.1:0",
 		BaseURL:    "https://drop.example.com",
 		DataDir:    srv.cfg.DataDir,
-		AdminToken: "admin-secret-token-0123456789",
+		AdminToken: testAdminToken,
 	}); err == nil {
 		t.Fatal("expected second server instance on locked DataDir to be rejected")
 	}
@@ -1188,7 +1188,7 @@ func TestSecurity_M09_InFlightUploadProtectedFromConcurrentGC(t *testing.T) {
 func TestSecurity_M10_RevokeTruthfullyReportsFileDeletionFailures(t *testing.T) {
 	srv, _ := newTestServer(t, nil)
 	zipData := makeZipBytes(t, map[string][]byte{"index.html": []byte("<h1>revoke-me</h1>")})
-	rec := multipartUpload(t, srv, "admin-secret-token-0123456789", map[string]string{
+	rec := multipartUpload(t, srv, testAdminToken, map[string]string{
 		"app": "revapp", "kind": "web", "silent": "true",
 	}, "site.zip", zipData)
 	if rec.Code != http.StatusCreated {
@@ -1201,7 +1201,7 @@ func TestSecurity_M10_RevokeTruthfullyReportsFileDeletionFailures(t *testing.T) 
 	srv.removeDirFn = func(string) error { return errors.New("simulated EBUSY") }
 
 	delReq := httptest.NewRequest(http.MethodDelete, "/api/v1/releases/"+rel.Token, nil)
-	delReq.Header.Set("Authorization", "Bearer admin-secret-token-0123456789")
+	delReq.Header.Set("Authorization", "Bearer "+testAdminToken)
 	delRec := httptest.NewRecorder()
 	srv.ServeHTTP(delRec, delReq)
 	if delRec.Code != http.StatusOK {
@@ -1273,7 +1273,7 @@ echo "Signer #1 public key SHA-256 digest: ` + strings.Repeat("ab", 32) + `"
 
 	// 1. Placeholder corrupt APK rejected (400).
 	badAPK := makeZipBytes(t, map[string][]byte{"AndroidManifest.xml": []byte("placeholder")})
-	rBad := multipartUpload(t, srv, "admin-secret-token-0123456789", map[string]string{
+	rBad := multipartUpload(t, srv, testAdminToken, map[string]string{
 		"app": "droid", "kind": "android", "silent": "true",
 	}, "bad.apk", badAPK)
 	if rBad.Code != http.StatusBadRequest {
@@ -1286,7 +1286,7 @@ echo "Signer #1 public key SHA-256 digest: ` + strings.Repeat("ab", 32) + `"
 
 	// 2. Tampered signature rejected (400).
 	_ = os.WriteFile(modeFile, []byte("fail"), 0o600)
-	rTampered := multipartUpload(t, srv, "admin-secret-token-0123456789", map[string]string{
+	rTampered := multipartUpload(t, srv, testAdminToken, map[string]string{
 		"app": "droid", "kind": "android", "silent": "true",
 	}, "tampered.apk", validAPK)
 	if rTampered.Code != http.StatusBadRequest {
@@ -1296,7 +1296,7 @@ echo "Signer #1 public key SHA-256 digest: ` + strings.Repeat("ab", 32) + `"
 	// 3. Untrusted publisher digest rejected (403).
 	_ = os.WriteFile(modeFile, []byte("ok"), 0o600)
 	_ = os.WriteFile(digestFile, []byte("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"), 0o600)
-	rUntrusted := multipartUpload(t, srv, "admin-secret-token-0123456789", map[string]string{
+	rUntrusted := multipartUpload(t, srv, testAdminToken, map[string]string{
 		"app": "droid", "kind": "android", "silent": "true",
 	}, "untrusted.apk", validAPK)
 	if rUntrusted.Code != http.StatusForbidden {
@@ -1305,7 +1305,7 @@ echo "Signer #1 public key SHA-256 digest: ` + strings.Repeat("ab", 32) + `"
 
 	// 4. Trusted publisher succeeds with SignVerified=true, ignores spoofed bundle_id, and landing/group pages show verified badge.
 	_ = os.WriteFile(digestFile, []byte(trustedDigest), 0o600)
-	rOK := multipartUpload(t, srv, "admin-secret-token-0123456789", map[string]string{
+	rOK := multipartUpload(t, srv, testAdminToken, map[string]string{
 		"app": "droid", "kind": "android", "bundle_id": "com.spoofed.fake", "silent": "true",
 	}, "ok.apk", validAPK)
 	if rOK.Code != http.StatusCreated {
@@ -1324,7 +1324,7 @@ echo "Signer #1 public key SHA-256 digest: ` + strings.Repeat("ab", 32) + `"
 	grpBody, _ := json.Marshal(map[string]any{"app": "droid", "tokens": []string{rel.Token}, "silent": true})
 	grpReq := httptest.NewRequest(http.MethodPost, "/api/v1/groups", bytes.NewReader(grpBody))
 	grpReq.Header.Set("Content-Type", "application/json")
-	grpReq.Header.Set("Authorization", "Bearer admin-secret-token-0123456789")
+	grpReq.Header.Set("Authorization", "Bearer "+testAdminToken)
 	grpRec := httptest.NewRecorder()
 	srv.ServeHTTP(grpRec, grpReq)
 	var grp model.ReleaseGroupResponse
@@ -1343,7 +1343,7 @@ echo "Signer #1 public key SHA-256 digest: ` + strings.Repeat("ab", 32) + `"
 		"META-INF/CERT.SF":     []byte("Signature-Version: 1.0\r\n"),
 		"META-INF/CERT.RSA":    []byte("unverified-sig-marker"),
 	})
-	rUnver := multipartUpload(t, unverSrv, "admin-secret-token-0123456789", map[string]string{
+	rUnver := multipartUpload(t, unverSrv, testAdminToken, map[string]string{
 		"app": "droid", "kind": "android", "silent": "true",
 	}, "ok.apk", v1MarkerAPK)
 	if rUnver.Code != http.StatusCreated {
@@ -1378,7 +1378,7 @@ func TestSecurity_M12_TestFlightURLRestrictedToAppleInvite(t *testing.T) {
 		})
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/releases", bytes.NewReader(payload))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer admin-secret-token-0123456789")
+		req.Header.Set("Authorization", "Bearer "+testAdminToken)
 		rr := httptest.NewRecorder()
 		srv.ServeHTTP(rr, req)
 		if rr.Code != http.StatusBadRequest {
@@ -1418,7 +1418,7 @@ func TestSecurity_M12_TestFlightURLRestrictedToAppleInvite(t *testing.T) {
 func TestSecurity_L01_NoStoreCacheHeadersOnTokenGatedEndpoints(t *testing.T) {
 	srv, _ := newTestServer(t, nil)
 	zipData := makeZipBytes(t, map[string][]byte{"index.html": []byte("<h1>cache-test</h1>")})
-	rec := multipartUpload(t, srv, "admin-secret-token-0123456789", map[string]string{
+	rec := multipartUpload(t, srv, testAdminToken, map[string]string{
 		"app": "cacheapp", "kind": "web", "silent": "true",
 	}, "site.zip", zipData)
 	if rec.Code != http.StatusCreated {
@@ -1451,7 +1451,7 @@ func TestSecurity_L01_NoStoreCacheHeadersOnTokenGatedEndpoints(t *testing.T) {
 
 	// Revoked resource 410 Gone must also send Cache-Control: no-store.
 	delReq := httptest.NewRequest(http.MethodDelete, "/api/v1/releases/"+rel.Token, nil)
-	delReq.Header.Set("Authorization", "Bearer admin-secret-token-0123456789")
+	delReq.Header.Set("Authorization", "Bearer "+testAdminToken)
 	srv.ServeHTTP(httptest.NewRecorder(), delReq)
 
 	goneRec := httptest.NewRecorder()
@@ -1463,7 +1463,7 @@ func TestSecurity_L01_NoStoreCacheHeadersOnTokenGatedEndpoints(t *testing.T) {
 
 func TestSecurity_Round2_DeepRegressions(t *testing.T) {
 	// 1. M-03: Malformed security boolean env var fails Config.Validate().
-	t.Setenv("DROPLANE_ADMIN_TOKEN", "valid-admin-token-0123456789")
+	t.Setenv("DROPLANE_ADMIN_TOKEN", "valid-admin-token-test-0123456789")
 	t.Setenv("DROPLANE_ADMIN_OIDC_ONLY", "maybe")
 	badEnvCfg := DefaultConfig()
 	if err := badEnvCfg.Validate(); err == nil {
@@ -1568,7 +1568,7 @@ func TestSecurity_Round2_DeepRegressions(t *testing.T) {
 	compressibleZip := makeZipBytes(t, map[string][]byte{
 		"index.html": bytes.Repeat([]byte("A"), 40*1024),
 	})
-	wqRec := multipartUpload(t, webQuotaSrv, "admin-secret-token-0123456789", map[string]string{
+	wqRec := multipartUpload(t, webQuotaSrv, testAdminToken, map[string]string{
 		"app": "webq", "kind": "web", "silent": "true",
 	}, "site.zip", compressibleZip)
 	if wqRec.Code != http.StatusInsufficientStorage {
@@ -1589,7 +1589,7 @@ func TestSecurity_Round2_DeepRegressions(t *testing.T) {
 	smallZip := makeZipBytes(t, map[string][]byte{
 		"index.html": bytes.Repeat([]byte("B"), 4*1024),
 	})
-	orphanRec := multipartUpload(t, webQuotaSrv, "admin-secret-token-0123456789", map[string]string{
+	orphanRec := multipartUpload(t, webQuotaSrv, testAdminToken, map[string]string{
 		"app": "webq", "kind": "web", "silent": "true",
 	}, "small.zip", smallZip)
 	if orphanRec.Code != http.StatusInsufficientStorage {
@@ -1647,7 +1647,7 @@ func TestSecurity_Round2_DeepRegressions(t *testing.T) {
 	streamReq := httptest.NewRequest(http.MethodPost, "/api/v1/releases", bytes.NewReader(mpBuf.Bytes()))
 	streamReq.ContentLength = -1 // simulate unknown-length io.Pipe / chunked stream!
 	streamReq.Header.Set("Content-Type", mw.FormDataContentType())
-	streamReq.Header.Set("Authorization", "Bearer admin-secret-token-0123456789")
+	streamReq.Header.Set("Authorization", "Bearer "+testAdminToken)
 	streamRec := httptest.NewRecorder()
 	tightSrv.ServeHTTP(streamRec, streamReq)
 	if streamRec.Code != http.StatusInsufficientStorage {
@@ -1661,7 +1661,7 @@ func TestSecurity_Round2_DeepRegressions(t *testing.T) {
 	}
 
 	// 7. M-01: Admin upload auto-retention MUST NOT evict another uploader's release under the same app.
-	const otherTok = "other-uploader-token-0123456789"
+	const otherTok = "other-uploader-token-test-0123456789"
 	retSrv, _ := newTestServer(t, func(c *Config) {
 		c.UploadTokens = []string{otherTok}
 		c.MaxReleasesPerApp = 1
@@ -1678,7 +1678,7 @@ func TestSecurity_Round2_DeepRegressions(t *testing.T) {
 
 	// Admin uploads two builds to the same app -> should evict admin's own older build, NEVER otherRel!
 	for i := 0; i < 2; i++ {
-		admRec := multipartUpload(t, retSrv, "admin-secret-token-0123456789", map[string]string{
+		admRec := multipartUpload(t, retSrv, testAdminToken, map[string]string{
 			"app": "sharedapp", "kind": "web", "silent": "true",
 		}, "site.zip", z)
 		if admRec.Code != http.StatusCreated {
@@ -1730,7 +1730,7 @@ func TestSecurity_Round4_QuotaOrphanReservation_OIDCLog_M10MetadataAndLogSanitiz
 		return 102 * 1024, nil // only 2 KiB above MinFreeDiskBytes
 	}
 	bigZip := makeZipBytes(t, map[string][]byte{"index.html": bytes.Repeat([]byte("D"), 16*1024)})
-	diskRec := multipartUpload(t, diskSrv, "admin-secret-token-0123456789", map[string]string{
+	diskRec := multipartUpload(t, diskSrv, testAdminToken, map[string]string{
 		"app": "diskapp", "kind": "web", "silent": "true",
 	}, "site.zip", bigZip)
 	if diskRec.Code != http.StatusInsufficientStorage {
@@ -1771,7 +1771,7 @@ dd if=/dev/zero of="$OUT" bs=1024 count=512 2>/dev/null
 		}
 	})
 	ipaBytes := makeSignedAdHocIPA(t, "com.corp.quota")
-	zqRec := multipartUpload(t, zQuotaSrv, "admin-secret-token-0123456789", map[string]string{
+	zqRec := multipartUpload(t, zQuotaSrv, testAdminToken, map[string]string{
 		"app": "zquota", "kind": "ios-adhoc", "resign": "true", "silent": "true",
 	}, "in.ipa", ipaBytes)
 	if zqRec.Code != http.StatusInsufficientStorage {
@@ -1801,7 +1801,7 @@ dd if=/dev/zero of="$OUT" bs=1024 count=512 2>/dev/null
 		"Payload/Bomb.app/Info.plist": infoPlistBomb,
 		"Payload/Bomb.app/zeros.bin":  bytes.Repeat([]byte{0}, 256*1024),
 	})
-	bombRec := multipartUpload(t, zBombSrv, "admin-secret-token-0123456789", map[string]string{
+	bombRec := multipartUpload(t, zBombSrv, testAdminToken, map[string]string{
 		"app": "zbomb", "kind": "ios-adhoc", "resign": "true", "silent": "true",
 	}, "bomb.ipa", bombIPA)
 	if bombRec.Code != http.StatusInsufficientStorage {
@@ -1844,7 +1844,7 @@ dd if=/dev/zero of="$OUT" bs=1024 count=512 2>/dev/null
 		c.MaxReleasesPerApp = 1
 	})
 	zipData := makeZipBytes(t, map[string][]byte{"index.html": []byte("<h1>m10</h1>")})
-	up1 := multipartUpload(t, m10Srv, "admin-secret-token-0123456789", map[string]string{
+	up1 := multipartUpload(t, m10Srv, testAdminToken, map[string]string{
 		"app": "m10app", "kind": "web", "silent": "true",
 	}, "v1.zip", zipData)
 	if up1.Code != http.StatusCreated {
@@ -1858,7 +1858,7 @@ dd if=/dev/zero of="$OUT" bs=1024 count=512 2>/dev/null
 		return fmt.Errorf("db busy updating %s/artifacts/%s", m10Srv.cfg.DataDir, rel1.Token)
 	}
 	delReq := httptest.NewRequest(http.MethodDelete, "/api/v1/releases/"+rel1.Token, nil)
-	delReq.Header.Set("Authorization", "Bearer admin-secret-token-0123456789")
+	delReq.Header.Set("Authorization", "Bearer "+testAdminToken)
 	delRec := httptest.NewRecorder()
 	m10Srv.ServeHTTP(delRec, delReq)
 	if delRec.Code != http.StatusOK {
@@ -1871,7 +1871,7 @@ dd if=/dev/zero of="$OUT" bs=1024 count=512 2>/dev/null
 	}
 
 	// Simulate post-delete DB failure in RevokeBatchDetailed AND Admin UI POST /admin/revoke/{tok} + /admin/revoke-batch.
-	up2 := multipartUpload(t, m10Srv, "admin-secret-token-0123456789", map[string]string{
+	up2 := multipartUpload(t, m10Srv, testAdminToken, map[string]string{
 		"app": "m10batch", "kind": "web", "silent": "true",
 	}, "v2.zip", zipData)
 	var rel2 model.ReleaseResponse
@@ -1881,18 +1881,18 @@ dd if=/dev/zero of="$OUT" bs=1024 count=512 2>/dev/null
 		t.Fatalf("expected RevokeBatchDetailed to surface post-delete DB metadata failure in PendingMetadataCleanup (not PendingCleanup), got %+v", batchRes)
 	}
 
-	up2b := multipartUpload(t, m10Srv, "admin-secret-token-0123456789", map[string]string{
+	up2b := multipartUpload(t, m10Srv, testAdminToken, map[string]string{
 		"app": "m10batchui", "kind": "web", "silent": "true",
 	}, "v2b.zip", zipData)
 	var rel2b model.ReleaseResponse
 	_ = json.Unmarshal(up2b.Body.Bytes(), &rel2b)
 
-	up3 := multipartUpload(t, m10Srv, "admin-secret-token-0123456789", map[string]string{
+	up3 := multipartUpload(t, m10Srv, testAdminToken, map[string]string{
 		"app": "m10admin", "kind": "web", "silent": "true",
 	}, "v3.zip", zipData)
 	var rel3 model.ReleaseResponse
 	_ = json.Unmarshal(up3.Body.Bytes(), &rel3)
-	admLoginReq := httptest.NewRequest(http.MethodPost, "/admin/login", strings.NewReader(url.Values{"token": {"admin-secret-token-0123456789"}}.Encode()))
+	admLoginReq := httptest.NewRequest(http.MethodPost, "/admin/login", strings.NewReader(url.Values{"token": {testAdminToken}}.Encode()))
 	admLoginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	admLoginRec := httptest.NewRecorder()
 	m10Srv.ServeHTTP(admLoginRec, admLoginReq)
@@ -1935,7 +1935,7 @@ dd if=/dev/zero of="$OUT" bs=1024 count=512 2>/dev/null
 
 	// Verify log sanitization: inject removeDirFn returning raw DataDir + full 26-char release token.
 	m10Srv.clearFileSizeFn = m10Srv.store.ClearReleaseFileSize
-	up4 := multipartUpload(t, m10Srv, "admin-secret-token-0123456789", map[string]string{
+	up4 := multipartUpload(t, m10Srv, testAdminToken, map[string]string{
 		"app": "m10log", "kind": "web", "silent": "true",
 	}, "v4.zip", zipData)
 	var rel4 model.ReleaseResponse
@@ -1946,7 +1946,7 @@ dd if=/dev/zero of="$OUT" bs=1024 count=512 2>/dev/null
 	}
 	logBuf.Reset()
 	// Trigger auto-retention by uploading a 2nd release for the same app (MaxReleasesPerApp=1).
-	up5 := multipartUpload(t, m10Srv, "admin-secret-token-0123456789", map[string]string{
+	up5 := multipartUpload(t, m10Srv, testAdminToken, map[string]string{
 		"app": "m10log", "kind": "web", "silent": "true",
 	}, "v5.zip", zipData)
 	if up5.Code != http.StatusCreated {

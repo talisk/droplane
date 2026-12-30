@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/subtle"
 	"fmt"
+	"math"
 	"net/netip"
 	"net/url"
 	"os"
@@ -80,7 +81,32 @@ func DefaultConfig() Config {
 		return *v
 	}
 
-	baseURL := strings.TrimRight(envOr("DROPLANE_BASE_URL", "http://127.0.0.1:8090"), "/")
+	// Validate before scaling to bytes or converting to the platform int.
+	number := func(key string, fallback, max int64) int64 {
+		raw := strings.TrimSpace(os.Getenv(key))
+		if raw == "" {
+			return fallback
+		}
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < 0 || n > max {
+			envErrs = append(envErrs, fmt.Sprintf("%s must be an integer between 0 and %d", key, max))
+			return fallback
+		}
+		return n
+	}
+	duration := func(key string, fallback time.Duration) time.Duration {
+		raw := strings.TrimSpace(os.Getenv(key))
+		if raw == "" {
+			return fallback
+		}
+		d, err := ParseHumanDuration(raw)
+		if err != nil || (key == "DROPLANE_ADMIN_SESSION_TTL" && d < time.Second) {
+			envErrs = append(envErrs, "invalid duration for "+key)
+			return fallback
+		}
+		return d
+	}
+	baseURL := envOr("DROPLANE_BASE_URL", "http://127.0.0.1:8090")
 	oidcRedirect := strings.TrimSpace(os.Getenv("DROPLANE_OIDC_REDIRECT_URL"))
 	appBundles, abErr := parseAppBundlesMap(os.Getenv("DROPLANE_ZSIGN_APP_BUNDLES"))
 	if abErr != nil {
@@ -103,7 +129,7 @@ func DefaultConfig() Config {
 		AdminPasswordHash:    strings.TrimSpace(os.Getenv("DROPLANE_ADMIN_PASSWORD_HASH")),
 		AdminAllowTokenLogin: optBool("DROPLANE_ADMIN_ALLOW_TOKEN_LOGIN"),
 		AdminOIDCOnly:        reqBool("DROPLANE_ADMIN_OIDC_ONLY", false),
-		AdminSessionTTL:      parseDurationEnv("DROPLANE_ADMIN_SESSION_TTL", 7*24*time.Hour),
+		AdminSessionTTL:      duration("DROPLANE_ADMIN_SESSION_TTL", 7*24*time.Hour),
 		TrustProxyHeaders:    optBool("DROPLANE_TRUST_PROXY"),
 		TrustedProxyCIDRs:    splitCSV(os.Getenv("DROPLANE_TRUSTED_PROXY_CIDRS")),
 		OIDC: auth.OIDCConfig{
@@ -119,15 +145,15 @@ func DefaultConfig() Config {
 			AutoRedirect:    reqBool("DROPLANE_OIDC_AUTO_REDIRECT", false),
 			CAFile:          strings.TrimSpace(os.Getenv("DROPLANE_OIDC_CA_FILE")),
 		},
-		DefaultTTL:             parseDurationEnv("DROPLANE_DEFAULT_TTL", 7*24*time.Hour),
-		MaxUploadBytes:         parseInt64Env("DROPLANE_MAX_UPLOAD_MB", 512) << 20,
-		MaxWebExtractSize:      parseInt64Env("DROPLANE_MAX_WEB_MB", 256) << 20,
-		MaxWebFiles:            int(parseInt64Env("DROPLANE_MAX_WEB_FILES", 5000)),
-		MaxStorageBytes:        parseInt64Env("DROPLANE_MAX_STORAGE_GB", 15) << 30,
-		MinFreeDiskBytes:       parseInt64Env("DROPLANE_MIN_FREE_DISK_MB", 256) << 20,
-		MaxReleasesPerApp:      int(parseInt64Env("DROPLANE_MAX_RELEASES_PER_APP", 20)),
-		MaxConcurrentUploads:   int(parseInt64Env("DROPLANE_MAX_CONCURRENT_UPLOADS", 4)),
-		GCInterval:             parseDurationEnv("DROPLANE_GC_INTERVAL", 10*time.Minute),
+		DefaultTTL:             duration("DROPLANE_DEFAULT_TTL", 7*24*time.Hour),
+		MaxUploadBytes:         number("DROPLANE_MAX_UPLOAD_MB", 512, (math.MaxInt64-maxMultipartOverheadBytes)>>20) << 20,
+		MaxWebExtractSize:      number("DROPLANE_MAX_WEB_MB", 256, math.MaxInt64>>20) << 20,
+		MaxWebFiles:            int(number("DROPLANE_MAX_WEB_FILES", 5000, math.MaxInt)),
+		MaxStorageBytes:        number("DROPLANE_MAX_STORAGE_GB", 15, math.MaxInt64>>30) << 30,
+		MinFreeDiskBytes:       number("DROPLANE_MIN_FREE_DISK_MB", 256, math.MaxInt64>>20) << 20,
+		MaxReleasesPerApp:      int(number("DROPLANE_MAX_RELEASES_PER_APP", 20, math.MaxInt)),
+		MaxConcurrentUploads:   int(number("DROPLANE_MAX_CONCURRENT_UPLOADS", 4, math.MaxInt)),
+		GCInterval:             duration("DROPLANE_GC_INTERVAL", 10*time.Minute),
 		WebhookURL:             strings.TrimSpace(os.Getenv("DROPLANE_WEBHOOK_URL")),
 		BarkURL:                strings.TrimSpace(os.Getenv("DROPLANE_BARK_URL")),
 		APKSignerBin:           strings.TrimSpace(os.Getenv("DROPLANE_APKSIGNER_BIN")),
@@ -279,29 +305,27 @@ func validateSecretToken(role, raw string) error {
 	if raw == "" || strings.TrimSpace(raw) != raw {
 		return fmt.Errorf("%s must be set without leading/trailing whitespace", role)
 	}
-	if len(raw) < 16 {
-		return fmt.Errorf("%s must be at least 16 characters", role)
+	minLen := 32
+	// Existing TOTP seed keys must remain readable when rotating old API tokens.
+	if role == "DROPLANE_DATA_ENCRYPTION_KEY" {
+		minLen = 16
+	}
+	if len(raw) < minLen {
+		return fmt.Errorf("%s must be at least %d characters", role, minLen)
 	}
 	for _, r := range raw {
 		if r < 0x21 || r > 0x7e {
 			return fmt.Errorf("%s contains invalid whitespace or control characters", role)
 		}
 	}
-	lower := strings.ToLower(raw)
-	for _, bad := range []string{
-		"replace_with", "replace-with", "changeme", "change_me", "change-me",
-		"your-token", "your_token", "placeholder", "insert_", "secret_here",
-		"todo_replace", "<token>",
-	} {
-		if strings.Contains(lower, bad) {
-			return fmt.Errorf("%s appears to use a template placeholder value; generate a unique random secret", role)
-		}
+	if auth.IsSecretPlaceholder(raw) {
+		return fmt.Errorf("%s appears to use a template placeholder value; generate a unique random secret", role)
 	}
 	distinct := make(map[byte]struct{}, 8)
 	for i := 0; i < len(raw); i++ {
 		distinct[raw[i]] = struct{}{}
 	}
-	if len(distinct) < 4 {
+	if len(distinct) < 8 || strings.Contains((raw + raw)[1:2*len(raw)-1], raw) {
 		return fmt.Errorf("%s has insufficient character diversity; generate a random secret", role)
 	}
 	return nil
@@ -338,8 +362,21 @@ func parseScopedTokenEntry(raw string) (secret string, allowedApps []string, err
 
 func validateTransportURL(name, raw string) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Host == "" || u.User != nil {
+	if err != nil || u.Hostname() == "" || u.User != nil {
 		return fmt.Errorf("%s must be a valid http(s) URL", name)
+	}
+	if name == "DROPLANE_BASE_URL" {
+		if (u.EscapedPath() != "" && u.EscapedPath() != "/") || strings.ContainsAny(raw, "?#") {
+			return fmt.Errorf("%s must be an origin without path, query or fragment", name)
+		}
+		if strings.HasSuffix(u.Host, ":") {
+			return fmt.Errorf("%s must have a valid port", name)
+		}
+		if port := u.Port(); port != "" {
+			if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+				return fmt.Errorf("%s must have a valid port", name)
+			}
+		}
 	}
 	scheme := strings.ToLower(u.Scheme)
 	switch scheme {
@@ -478,30 +515,6 @@ func parseAppBundlesMap(raw string) (map[string][]string, error) {
 	return out, nil
 }
 
-func parseInt64Env(key string, fallback int64) int64 {
-	raw := strings.TrimSpace(os.Getenv(key))
-	if raw == "" {
-		return fallback
-	}
-	v, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || v < 0 {
-		return fallback
-	}
-	return v
-}
-
-func parseDurationEnv(key string, fallback time.Duration) time.Duration {
-	raw := strings.TrimSpace(os.Getenv(key))
-	if raw == "" {
-		return fallback
-	}
-	d, err := ParseHumanDuration(raw)
-	if err != nil {
-		return fallback
-	}
-	return d
-}
-
 // ParseHumanDuration parses Go durations plus day suffixes like "7d" or "30d".
 func ParseHumanDuration(s string) (time.Duration, error) {
 	s = strings.ToLower(strings.TrimSpace(s))
@@ -513,8 +526,8 @@ func ParseHumanDuration(s string) (time.Duration, error) {
 	}
 	if strings.HasSuffix(s, "d") {
 		numStr := strings.TrimSuffix(s, "d")
-		days, err := strconv.Atoi(numStr)
-		if err != nil || days < 0 {
+		days, err := strconv.ParseInt(numStr, 10, 64)
+		if err != nil || days < 0 || days > math.MaxInt64/int64(24*time.Hour) {
 			return 0, fmt.Errorf("invalid day duration %q", s)
 		}
 		return time.Duration(days) * 24 * time.Hour, nil

@@ -188,7 +188,7 @@
         </div>
         <div class="meta-item">
           <div class="meta-label">默认有效期 / 定时 GC</div>
-          <div class="meta-val">{{formatDuration .Runtime.DefaultTTL}} / 每 {{formatDuration .Runtime.GCInterval}}</div>
+          <div class="meta-val">{{formatDuration .Runtime.DefaultTTL}} / {{if .Runtime.GCInterval}}每 {{formatDuration .Runtime.GCInterval}}{{else}}自动清理已关闭{{end}}</div>
         </div>
         <div class="meta-item">
           <div class="meta-label">自动保留上限</div>
@@ -229,7 +229,7 @@
             <div class="maint-title">按保留数清理旧产物</div>
             <div class="maint-desc">按「项目 + 平台」分组，仅保留最新 N 个有效构建，其余更旧产物立即撤销并删盘。</div>
           </div>
-          <form method="post" action="/admin/prune" class="maint-form" onsubmit="return confirm('确认按当前保留策略撤销并删除更旧的产物文件？');">
+          <form method="post" action="/admin/prune" class="maint-form" data-confirm="确认按当前保留策略撤销并删除更旧的产物文件？">
             <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
             <input type="hidden" name="return_app" value="{{.AppFilter}}">
             <input type="hidden" name="return_kind" value="{{.KindFilter}}">
@@ -272,7 +272,7 @@
             <div class="maint-title">清空已失效历史记录</div>
             <div class="maint-desc">先执行磁盘 GC，再从 SQLite 彻底删除已过期/已撤销的历史条目（{{.Stats.ClosedReleases}} 条产物 · {{.Stats.ClosedGroups}} 个发布组）。</div>
           </div>
-          <form method="post" action="/admin/purge-closed" class="maint-form" onsubmit="return confirm('确认永久清空所有已过期及已撤销的历史数据库记录与残留文件？此操作不可撤销。');">
+          <form method="post" action="/admin/purge-closed" class="maint-form" data-confirm="确认永久清空所有已过期及已撤销的历史数据库记录与残留文件？此操作不可撤销。">
             <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
             <input type="hidden" name="return_app" value="{{.AppFilter}}">
             <input type="hidden" name="return_kind" value="{{.KindFilter}}">
@@ -331,7 +331,7 @@
                 <div class="row-actions">
                   <a class="link-action" href="/admin?app={{.AppSlug}}{{if $.IncludeClosed}}&amp;all=1{{end}}">查看明细</a>
                   {{if gt .ActiveCount 1}}
-                  <form method="post" action="/admin/prune" class="row-actions" style="margin:0;" onsubmit="return confirm('确认清理 {{.AppSlug}} 的旧产物？');">
+                  <form method="post" action="/admin/prune" class="row-actions" style="margin:0;" data-confirm="确认清理 {{.AppSlug}} 的旧产物？">
                     <input type="hidden" name="_csrf" value="{{$.CSRFToken}}">
                     <input type="hidden" name="app" value="{{.AppSlug}}">
                     <input type="hidden" name="return_app" value="{{$.AppFilter}}">
@@ -403,7 +403,7 @@
                   {{if .IsActive}}
                     <a class="link-action" href="{{.URLs.GroupURL}}" target="_blank" rel="noopener">分流页</a>
                     <a class="link-action" href="{{.URLs.QRPNGURL}}" target="_blank" rel="noopener">万能码</a>
-                    <form method="post" action="/admin/groups/revoke/{{.Token}}" style="margin:0;" onsubmit="return confirm('仅撤销该发布组分流入口（子产物独立链接保留）？');">
+                    <form method="post" action="/admin/groups/revoke/{{.Token}}" style="margin:0;" data-confirm="仅撤销该发布组分流入口（子产物独立链接保留）？">
                       <input type="hidden" name="_csrf" value="{{$.CSRFToken}}">
                       <input type="hidden" name="return_app" value="{{$.AppFilter}}">
                       <input type="hidden" name="return_kind" value="{{$.KindFilter}}">
@@ -411,7 +411,7 @@
                       <input type="hidden" name="return_all" value="{{if $.IncludeClosed}}1{{end}}">
                       <button type="submit" class="btn btn-secondary btn-xs">仅撤销组</button>
                     </form>
-                    <form method="post" action="/admin/groups/revoke/{{.Token}}" style="margin:0;" onsubmit="return confirm('确认撤销该发布组并同时删除其包含的 {{.ActiveChildren}} 个生效子产物？');">
+                    <form method="post" action="/admin/groups/revoke/{{.Token}}" style="margin:0;" data-confirm="确认撤销该发布组并同时删除其包含的 {{.ActiveChildren}} 个生效子产物？">
                       <input type="hidden" name="_csrf" value="{{$.CSRFToken}}">
                       <input type="hidden" name="revoke_releases" value="1">
                       <input type="hidden" name="return_app" value="{{$.AppFilter}}">
@@ -472,7 +472,7 @@
         </form>
       </div>
 
-      <form id="batch-revoke-form" method="post" action="/admin/revoke-batch" class="batch-bar" onsubmit="return confirmBatchRevoke();">
+      <form id="batch-revoke-form" method="post" action="/admin/revoke-batch" class="batch-bar">
         <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
         <input type="hidden" name="return_app" value="{{.AppFilter}}">
         <input type="hidden" name="return_kind" value="{{.KindFilter}}">
@@ -546,7 +546,7 @@
                     {{if .URLs.WebPreviewURL}}<a class="link-action" href="{{.URLs.WebPreviewURL}}" target="_blank" rel="noopener noreferrer">预览</a>{{end}}
                     <a class="link-action" href="{{.URLs.QRPNGURL}}" target="_blank" rel="noopener noreferrer">二维码</a>
                     {{if .URLs.QRInstallPNGURL}}<a class="link-action" href="{{.URLs.QRInstallPNGURL}}" target="_blank" rel="noopener noreferrer">直装码</a>{{end}}
-                    <form method="post" action="/admin/revoke/{{.Token}}" style="margin:0;" onsubmit="return confirm('确认撤销该发布并删除底层产物文件？');">
+                    <form method="post" action="/admin/revoke/{{.Token}}" style="margin:0;" data-confirm="确认撤销该发布并删除底层产物文件？">
                       <input type="hidden" name="_csrf" value="{{$.CSRFToken}}">
                       <input type="hidden" name="return_app" value="{{$.AppFilter}}">
                       <input type="hidden" name="return_kind" value="{{$.KindFilter}}">
@@ -567,7 +567,12 @@
     <div class="footer">{{template "brand-plane-glyph"}}<span>Droplane Console · {{.Runtime.Version}}{{if and .Runtime.Commit (ne .Runtime.Commit .Runtime.Version)}} ({{shortSHA .Runtime.Commit}}){{end}}</span></div>
   </div>
 
-  <script>
+  <script nonce="{{.CSPNonce}}">
+    document.querySelectorAll('form[data-confirm]').forEach(function(form) {
+      form.addEventListener('submit', function(event) {
+        if (!confirm(form.dataset.confirm)) event.preventDefault();
+      });
+    });
     (function() {
       var selectAll = document.getElementById("select-all");
       var checks = Array.prototype.slice.call(document.querySelectorAll(".row-check"));
@@ -594,11 +599,11 @@
       checks.forEach(function(c) { c.addEventListener("change", syncBatchState); });
       syncBatchState();
 
-      window.confirmBatchRevoke = function() {
+      var batchForm = document.getElementById("batch-revoke-form");
+      if (batchForm) batchForm.addEventListener("submit", function(event) {
         var selected = checks.filter(function(c) { return c.checked; }).length;
-        if (selected === 0) return false;
-        return confirm("确认批量撤销选中的 " + selected + " 个产物并永久删除底层磁盘文件？");
-      };
+        if (selected === 0 || !confirm("确认批量撤销选中的 " + selected + " 个产物并永久删除底层磁盘文件？")) event.preventDefault();
+      });
     })();
   </script>
   {{end}}

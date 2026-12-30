@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,9 +19,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/talisk/droplane/internal/artifact"
 	"github.com/talisk/droplane/internal/model"
-	"github.com/talisk/droplane/internal/signer"
 	"github.com/talisk/droplane/internal/store"
 )
 
@@ -243,15 +240,12 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 	// Enforce an overall HTTP body cap to bound framing and non-file parts.
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+maxMultipartOverheadBytes)
 
-	// Pre-reserve storage quota before accepting upload bytes to disk.
-	var initialReserve int64
-	if r.ContentLength > 0 {
-		initialReserve = r.ContentLength
-		if initialReserve > maxBytes {
-			initialReserve = maxBytes
-		}
-	}
-	qRes, qErr := s.reserveQuota(r.Context(), initialReserve)
+	// Content-Length includes multipart headers and fields that never reach
+	// disk. Use it as a target, and reserve the actual file bytes before each
+	// write if the remaining quota cannot cover the full HTTP request.
+	qRes := &quotaReservation{srv: s}
+	preferred := min(max(0, r.ContentLength), maxBytes)
+	_, qErr := qRes.reserve(r.Context(), preferred, 0, true)
 	if qErr != nil {
 		writeQuotaError(w, qErr, "storage quota exceeded; revoke old releases or run gc")
 		return
@@ -266,8 +260,8 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 	}
 
 	fields := make(map[string]string)
+	stage := uploadStage{quota: qRes, fields: fields}
 	var (
-		tmpPath         string
 		origFileName    string
 		uploadedSize    int64
 		fileSHA256      string
@@ -275,9 +269,9 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 		totalFieldBytes int64
 	)
 	defer func() {
-		if tmpPath != "" {
-			_ = os.Remove(tmpPath)
-			qRes.UntrackTemp("tmp/" + filepath.Base(tmpPath))
+		if stage.input != "" {
+			_ = os.Remove(stage.input)
+			qRes.UntrackTemp("tmp/" + filepath.Base(stage.input))
 		}
 	}()
 
@@ -304,9 +298,13 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 
 		name := part.FormName()
 		if name == "file" {
-			if tmpPath != "" {
+			if stage.input != "" {
 				_ = part.Close()
 				writeAPIError(w, http.StatusBadRequest, "multiple file fields are not allowed")
+				return
+			}
+			if len(part.FileName()) > 255 {
+				writeAPIError(w, http.StatusBadRequest, "upload filename exceeds 255 bytes")
 				return
 			}
 			origFileName = sanitizeFileName(part.FileName())
@@ -316,15 +314,14 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 				writeAPIError(w, http.StatusInternalServerError, "failed to allocate temp file")
 				return
 			}
-			tmpPath = tmpFile.Name()
-			qRes.TrackTemp("tmp/" + filepath.Base(tmpPath))
+			stage.input = tmpFile.Name()
+			qRes.TrackTemp("tmp/" + filepath.Base(stage.input))
 			hasher := sha256.New()
 			// Reserve storage quota incrementally BEFORE bytes reach disk so even unknown-length
 			// chunked / io.Pipe uploads cannot exceed MaxStorageBytes during streaming.
 			qWriter := &quotaStreamWriter{
-				ctx:       r.Context(),
-				qRes:      qRes,
-				chunkStep: 256 << 10,
+				ctx:  r.Context(),
+				qRes: qRes,
 			}
 			n, copyErr := io.Copy(io.MultiWriter(qWriter, tmpFile, hasher), io.LimitReader(part, maxBytes+1))
 			closeErr := tmpFile.Close()
@@ -450,7 +447,7 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if tmpPath == "" || uploadedSize == 0 {
+	if stage.input == "" || uploadedSize == 0 {
 		writeAPIError(w, http.StatusBadRequest, "artifact file is required")
 		return
 	}
@@ -511,367 +508,31 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 		ExpiresAt:   expiresAt,
 	}
 
+	stage.rel = rel
+	stage.dir = stageDir
 	switch kind {
 	case model.KindWeb:
-		webDir := filepath.Join(stageDir, "web")
-		// Reserve extracted bytes incrementally BEFORE each chunk is written to disk,
-		// keeping uploadedSize + extractedSoFar within MaxStorageBytes throughout peak co-existence.
-		var extractedSoFar int64
-		res, err := artifact.ExtractWebZipWithBudget(tmpPath, webDir, s.cfg.MaxWebExtractSize, s.cfg.MaxWebFiles, func(delta int64) error {
-			extractedSoFar += delta
-			return qRes.Adjust(r.Context(), uploadedSize+extractedSoFar)
-		})
-		if err != nil {
-			if errors.Is(err, errQuotaExceeded) || errors.Is(err, errQuotaUnavailable) {
-				writeQuotaError(w, err, "extracted web bundle exceeds storage quota")
-				return
-			}
-			writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("invalid web bundle: %v", err))
+		if !s.stageWeb(w, r, &stage) {
 			return
 		}
-		// Remove input zip now that extraction succeeded, then settle reservation to final extracted size.
-		if rmErr := os.Remove(tmpPath); rmErr == nil || os.IsNotExist(rmErr) {
-			qRes.UntrackTemp("tmp/" + filepath.Base(tmpPath))
-			tmpPath = ""
-			_ = qRes.Adjust(r.Context(), res.TotalBytes)
-		}
-		spaFallback := fields["spa_fallback"] != "false" && fields["spa_fallback"] != "0"
-		rel.FileName = firstNonEmpty(origFileName, "web.zip")
-		rel.FileSize = res.TotalBytes
-		rel.Meta.WebEntryFile = res.EntryFile
-		rel.Meta.WebFileCount = res.FileCount
-		rel.Meta.SPAFallback = spaFallback
-
 	case model.KindAndroid:
-		apkInfo, err := artifact.ParseAPK(tmpPath)
-		if err != nil {
-			writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("invalid apk: %v", err))
+		if !s.stageAndroid(w, r, &stage) {
 			return
 		}
-		if s.cfg.APKSignerBin != "" || s.cfg.APKRequireVerified || len(s.cfg.APKAllowedSignerSHA256) > 0 {
-			sigRes, sigErr := artifact.VerifyAPKWithApksigner(r.Context(), tmpPath, s.cfg.APKSignerBin, s.cfg.APKAllowedSignerSHA256)
-			if sigErr != nil {
-				if errors.Is(sigErr, artifact.ErrUntrustedAPKSigner) {
-					writeAPIError(w, http.StatusForbidden, "apk publisher certificate is not authorized")
-					return
-				}
-				writeAPIError(w, http.StatusBadRequest, "apk signature verification failed")
-				return
-			}
-			apkInfo.SignVerified = true
-			if len(sigRes.Schemes) > 0 {
-				apkInfo.SignType = "verified (" + strings.Join(sigRes.Schemes, "+") + ")"
-			} else {
-				apkInfo.SignType = "verified"
-			}
-			if len(s.cfg.APKAllowedSignerSHA256) > 0 {
-				apkInfo.SignDetail = "apksigner-verified-trusted:" + sigRes.SignerSHA256[:16]
-			} else {
-				apkInfo.SignDetail = "apksigner-verified:" + sigRes.SignerSHA256[:16]
-			}
-		}
-
-		if fields["app_name"] == "" && apkInfo.AppName != "" {
-			rel.AppName = apkInfo.AppName
-		}
-		// Always trust the actual parsed APK package name over caller-supplied bundle_id.
-		rel.BundleID = firstNonEmpty(apkInfo.PackageName, fields["bundle_id"])
-		rel.Version = firstNonEmpty(fields["version"], apkInfo.VersionName)
-		rel.BuildNumber = firstNonEmpty(fields["build_number"], apkInfo.VersionCode)
-		rel.Meta.MinOSVersion = apkInfo.MinSDK
-		rel.Meta.TargetSDK = apkInfo.TargetSDK
-		rel.Meta.SignType = apkInfo.SignType
-		rel.Meta.SignVerified = apkInfo.SignVerified
-		rel.Meta.SignDetail = apkInfo.SignDetail
-
-		var iconBytes int64
-		if len(apkInfo.IconPNG) > 0 {
-			iconBytes = int64(len(apkInfo.IconPNG))
-			if err := qRes.Adjust(r.Context(), uploadedSize+iconBytes); err != nil {
-				writeQuotaError(w, err, "storage quota exceeded; revoke old releases or run gc")
-				return
-			}
-			if err := os.WriteFile(filepath.Join(stageDir, "icon.png"), apkInfo.IconPNG, 0o640); err == nil {
-				rel.HasIcon = true
-			}
-		}
-		rel.FileName = ensureExt(firstNonEmpty(origFileName, appSlug+".apk"), ".apk", false)
-		if err := moveFile(tmpPath, filepath.Join(stageDir, rel.FileName)); err != nil {
-			writeAPIError(w, http.StatusInternalServerError, "failed to store apk")
-			return
-		}
-		qRes.UntrackTemp("tmp/" + filepath.Base(tmpPath))
-		tmpPath = ""
-
 	case model.KindIOSAdHoc, model.KindIOSTrollStore:
-		workingIPA := tmpPath
-		var (
-			resigned         bool
-			targetBundleID   string
-			serverProvSHA256 string
-		)
-		// Optional server-side zsign re-signing for Ad-Hoc requires dedicated signing authorization
-		// plus pre-resign & post-resign IPA validation and app/bundle/team/profile policy verification.
-		if kind == model.KindIOSAdHoc && (fields["resign"] == "true" || fields["resign"] == "1") {
-			if !principal.CanResign {
-				writeAPIError(w, http.StatusForbidden, "token is not authorized for server-side resigning")
-				return
-			}
-			if !s.cfg.ZSign.Enabled() {
-				writeAPIError(w, http.StatusBadRequest, "server-side zsign is not configured; sign locally or configure DROPLANE_ZSIGN_*")
-				return
-			}
-			preInfo, preErr := artifact.ParseIPA(tmpPath)
-			if preErr != nil {
-				writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("invalid ipa before resign: %v", preErr))
-				return
-			}
-			targetBundleID = firstNonEmpty(s.cfg.ZSign.BundleIDOverride, preInfo.BundleID)
-			if !s.cfg.ZSign.AllowsAppBundle(appSlug, preInfo.BundleID) || !s.cfg.ZSign.AllowsAppBundle(appSlug, targetBundleID) {
-				writeAPIError(w, http.StatusForbidden, "app or bundle_id is not authorized for server-side resigning")
-				return
-			}
-			profile, provErr := s.cfg.ZSign.CheckSigningMaterial(s.now())
-			if provErr != nil {
-				log.Printf("droplane zsign audit: status=rejected_signing_material principal=%s app=%s reason=%v", principal.TokenID, appSlug, provErr)
-				writeAPIError(w, http.StatusForbidden, "server signing credentials or provisioning profile failed policy checks")
-				return
-			}
-			if !profile.AllowsBundleID(targetBundleID) {
-				writeAPIError(w, http.StatusForbidden, "ipa bundle_id does not match server provisioning profile")
-				return
-			}
-			serverProvSHA256 = profile.SHA256
-
-			// Measure exact uncompressed payload of inputIPA BEFORE spawning zsign so a compressed
-			// IPA ZIP bomb cannot burst past MaxStorageBytes inside zsign's temporary unpack directory.
-			maxUncompressedCap := maxBytes * 4
-			if maxUncompressedCap <= 0 || maxUncompressedCap > (2<<30) {
-				maxUncompressedCap = 2 << 30
-			}
-			if s.cfg.MaxStorageBytes > 0 && s.cfg.MaxStorageBytes < maxUncompressedCap {
-				maxUncompressedCap = s.cfg.MaxStorageBytes
-			}
-			uncompressedInput, _, measErr := artifact.MeasureIPAZipUncompressed(tmpPath, maxUncompressedCap)
-			if measErr != nil {
-				if errors.Is(measErr, artifact.ErrIPAUncompressedLimitExceeded) {
-					writeAPIError(w, http.StatusInsufficientStorage, "ipa uncompressed payload exceeds storage quota")
-					return
-				}
-				writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("invalid ipa archive before resign: %v", measErr))
-				return
-			}
-
-			// Pre-reserve peak co-existing disk occupancy (original IPA + unpacked input tree + hard-capped
-			// zsign output & PEM scratch) BEFORE launching external zsign so total disk usage stays strictly
-			// within MaxStorageBytes and MinFreeDiskBytes.
-			preferredOutputCap := uploadedSize + (4 << 20)
-			if preferredOutputCap > maxBytes {
-				preferredOutputCap = maxBytes
-			}
-			minOutputCap := uploadedSize
-			if minOutputCap < 64<<10 {
-				minOutputCap = 64 << 10
-			}
-			if minOutputCap > preferredOutputCap {
-				minOutputCap = preferredOutputCap
-			}
-			const (
-				preferredWorkOverhead = int64(256 << 10)
-				minWorkOverhead       = int64(16 << 10)
-			)
-			preferredTotal := uploadedSize + uncompressedInput + preferredOutputCap + preferredWorkOverhead
-			minRequiredTotal := uploadedSize + uncompressedInput + minOutputCap + minWorkOverhead
-			grantedTotal, grantErr := qRes.ReserveUpTo(r.Context(), preferredTotal, minRequiredTotal)
-			if grantErr != nil {
-				writeQuotaError(w, grantErr, "resigning ipa would exceed storage quota")
-				return
-			}
-			zsignTotalBudget := grantedTotal - uploadedSize
-			zsignOutputCap := zsignTotalBudget - uncompressedInput - minWorkOverhead
-			if zsignOutputCap > maxBytes {
-				zsignOutputCap = maxBytes
-			}
-			if zsignOutputCap < minOutputCap {
-				zsignOutputCap = minOutputCap
-			}
-
-			resignedPath := tmpPath + ".resigned.ipa"
-			qRes.TrackTemp("tmp/" + filepath.Base(resignedPath))
-			// Register cleanup BEFORE invoking zsign so partial output on failure is always removed.
-			defer func() {
-				if resignedPath != "" {
-					_ = os.Remove(resignedPath)
-					qRes.UntrackTemp("tmp/" + filepath.Base(resignedPath))
-				}
-			}()
-
-			zsignWorkDir, workErr := os.MkdirTemp(filepath.Join(s.cfg.DataDir, "tmp"), "zsign-*")
-			if workErr != nil {
-				writeAPIError(w, http.StatusInternalServerError, "failed to allocate signing workspace")
-				return
-			}
-			_ = os.Chmod(zsignWorkDir, 0o700)
-			qRes.TrackTemp("tmp/" + filepath.Base(zsignWorkDir))
-			defer func() {
-				_ = os.RemoveAll(zsignWorkDir)
-				qRes.UntrackTemp("tmp/" + filepath.Base(zsignWorkDir))
-			}()
-
-			runZCfg := s.cfg.ZSign
-			runZCfg.MaxOutputBytes = zsignOutputCap
-			runZCfg.MaxTotalWorkBytes = zsignTotalBudget
-			runZCfg.TempBaseDir = filepath.Join(s.cfg.DataDir, "tmp")
-			runZCfg.WorkDir = zsignWorkDir
-			if err := signer.ResignWithZSign(r.Context(), runZCfg, tmpPath, resignedPath); err != nil {
-				if errors.Is(err, signer.ErrZSignOutputLimitExceeded) {
-					log.Printf("droplane zsign audit: status=rejected_quota_exceeded principal=%s app=%s bundle_id=%s", principal.TokenID, appSlug, preInfo.BundleID)
-					writeAPIError(w, http.StatusInsufficientStorage, "resigned ipa exceeded storage quota limit")
-					return
-				}
-				log.Printf("droplane zsign audit: status=failed principal=%s app=%s bundle_id=%s", principal.TokenID, appSlug, preInfo.BundleID)
-				writeAPIError(w, http.StatusBadRequest, "server zsign failed")
-				return
-			}
-			// Remove signing work dir immediately once zsign finishes.
-			_ = os.RemoveAll(zsignWorkDir)
-			qRes.UntrackTemp("tmp/" + filepath.Base(zsignWorkDir))
-
-			sz, digest, statErr := fileSizeAndSHA256(resignedPath)
-			if statErr != nil {
-				writeAPIError(w, http.StatusInternalServerError, "failed to inspect resigned ipa")
-				return
-			}
-			if sz > maxBytes {
-				writeAPIError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("resigned ipa exceeds max upload size (%s)", formatBytes(maxBytes)))
-				return
-			}
-			if err := qRes.Adjust(r.Context(), uploadedSize+sz); err != nil {
-				writeQuotaError(w, err, "resigned ipa exceeds storage quota")
-				return
-			}
-			// Delete input IPA now that resigned output is complete, then settle reservation to resigned size.
-			if rmErr := os.Remove(tmpPath); rmErr == nil || os.IsNotExist(rmErr) {
-				qRes.UntrackTemp("tmp/" + filepath.Base(tmpPath))
-				tmpPath = ""
-				_ = qRes.Adjust(r.Context(), sz)
-			}
-			workingIPA = resignedPath
-			resigned = true
-			rel.FileSize = sz
-			rel.SHA256 = digest
-		}
-
-		ipaInfo, err := artifact.ParseIPA(workingIPA)
-		if err != nil {
-			writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("invalid ipa/tipa: %v", err))
+		if !s.stageIPA(w, r, &stage, principal, maxBytes) {
 			return
 		}
-		if resigned {
-			// Post-resign defense-in-depth: strictly verify output bundle ID equals the authorized target,
-			// output embeds the EXACT server provisioning profile and code signature, satisfies policy,
-			// AND cryptographically verify the Mach-O LC_CODE_SIGNATURE (CodeDirectory, signed entitlements
-			// per Apple QA1879, and CMS signature against the configured server signing certificate).
-			if ipaInfo.BundleID != targetBundleID {
-				log.Printf("droplane zsign audit: status=rejected_bundle_mismatch principal=%s app=%s want=%s got=%s", principal.TokenID, appSlug, targetBundleID, ipaInfo.BundleID)
-				writeAPIError(w, http.StatusForbidden, "resigned ipa bundle_id does not match authorized target")
-				return
-			}
-			if !ipaInfo.ProvisionValid || ipaInfo.ProvisionExpiresAt == nil || !s.now().Before(*ipaInfo.ProvisionExpiresAt) ||
-				subtle.ConstantTimeCompare([]byte(ipaInfo.ProvisionSHA256), []byte(serverProvSHA256)) != 1 || !ipaInfo.HasCodeSignature {
-				log.Printf("droplane zsign audit: status=rejected_profile_mismatch principal=%s app=%s bundle_id=%s", principal.TokenID, appSlug, ipaInfo.BundleID)
-				writeAPIError(w, http.StatusForbidden, "resigned ipa does not contain expected server provisioning profile and signature")
-				return
-			}
-			if !s.cfg.ZSign.AllowsAppBundle(appSlug, ipaInfo.BundleID) {
-				writeAPIError(w, http.StatusForbidden, "resigned ipa bundle_id violates signing policy")
-				return
-			}
-			// Pre-reserve and track verification scratch workspace inside DataDir/tmp before running OpenSSL CMS verify.
-			grantedVerifyTotal, verifyGrantErr := qRes.ReserveUpTo(r.Context(), rel.FileSize+(2<<20), rel.FileSize+(64<<10))
-			if verifyGrantErr != nil {
-				writeQuotaError(w, verifyGrantErr, "verifying resigned ipa would exceed storage quota")
-				return
-			}
-			verifyBudget := grantedVerifyTotal - rel.FileSize
-			verifyWorkDir, vwErr := os.MkdirTemp(filepath.Join(s.cfg.DataDir, "tmp"), "csverify-*")
-			if vwErr != nil {
-				writeAPIError(w, http.StatusInternalServerError, "failed to allocate verification workspace")
-				return
-			}
-			_ = os.Chmod(verifyWorkDir, 0o700)
-			qRes.TrackTemp("tmp/" + filepath.Base(verifyWorkDir))
-			defer func() {
-				_ = os.RemoveAll(verifyWorkDir)
-				qRes.UntrackTemp("tmp/" + filepath.Base(verifyWorkDir))
-			}()
-
-			verifyZCfg := s.cfg.ZSign
-			verifyZCfg.TempBaseDir = filepath.Join(s.cfg.DataDir, "tmp")
-			verifyZCfg.WorkDir = verifyWorkDir
-			verifyZCfg.MaxVerifyWorkBytes = verifyBudget
-			if err := signer.VerifyResignedIPASignature(r.Context(), verifyZCfg, workingIPA, targetBundleID); err != nil {
-				log.Printf("droplane zsign audit: status=rejected_signature_invalid principal=%s app=%s bundle_id=%s", principal.TokenID, appSlug, ipaInfo.BundleID)
-				writeAPIError(w, http.StatusForbidden, "resigned ipa failed cryptographic code signature verification")
-				return
-			}
-			_ = os.RemoveAll(verifyWorkDir)
-			qRes.UntrackTemp("tmp/" + filepath.Base(verifyWorkDir))
-			_ = qRes.Adjust(r.Context(), rel.FileSize)
-			ipaInfo.SignVerified = true
-			ipaInfo.SignDetail = "server-resign-codesign-verified"
-			log.Printf("droplane zsign audit: status=ok principal=%s app=%s bundle_id=%s", principal.TokenID, appSlug, ipaInfo.BundleID)
-		}
-		if fields["app_name"] == "" && ipaInfo.AppName != "" {
-			rel.AppName = ipaInfo.AppName
-		}
-		// Always trust actual parsed IPA CFBundleIdentifier over caller-supplied bundle_id.
-		rel.BundleID = firstNonEmpty(ipaInfo.BundleID, fields["bundle_id"])
-		rel.Version = firstNonEmpty(fields["version"], ipaInfo.Version)
-		rel.BuildNumber = firstNonEmpty(fields["build_number"], ipaInfo.BuildNumber)
-		rel.Meta.MinOSVersion = ipaInfo.MinOSVersion
-		rel.Meta.SignType = ipaInfo.SignType
-		rel.Meta.SignVerified = ipaInfo.SignVerified
-		rel.Meta.SignDetail = ipaInfo.SignDetail
-		rel.Meta.TeamName = ipaInfo.TeamName
-		rel.Meta.ProfileName = ipaInfo.ProfileName
-		rel.Meta.ProvisionExpiresAt = ipaInfo.ProvisionExpiresAt
-		rel.Meta.ProvisionedDeviceCount = ipaInfo.ProvisionedDeviceCount
-		rel.Meta.ProvisionedDeviceSuffixes = ipaInfo.ProvisionedDeviceSuffixes
-		if kind == model.KindIOSTrollStore && (rel.Meta.SignType == "" || rel.Meta.SignType == "unsigned") {
-			rel.Meta.SignType = "trollstore"
-		}
-		if len(ipaInfo.IconPNG) > 0 {
-			if err := qRes.Adjust(r.Context(), rel.FileSize+int64(len(ipaInfo.IconPNG))); err != nil {
-				writeQuotaError(w, err, "storage quota exceeded; revoke old releases or run gc")
-				return
-			}
-			if err := os.WriteFile(filepath.Join(stageDir, "icon.png"), ipaInfo.IconPNG, 0o640); err == nil {
-				rel.HasIcon = true
-			}
-		}
-
-		defaultExt := ".ipa"
-		if kind == model.KindIOSTrollStore && strings.HasSuffix(strings.ToLower(origFileName), ".tipa") {
-			defaultExt = ".tipa"
-		}
-		rel.FileName = ensureExt(firstNonEmpty(origFileName, appSlug+defaultExt), defaultExt, true)
-		if err := moveFile(workingIPA, filepath.Join(stageDir, rel.FileName)); err != nil {
-			writeAPIError(w, http.StatusInternalServerError, "failed to store ipa")
-			return
-		}
-		qRes.UntrackTemp("tmp/" + filepath.Base(workingIPA))
-		if workingIPA == tmpPath {
-			tmpPath = ""
-		}
+	default:
+		writeAPIError(w, http.StatusBadRequest, "unsupported upload kind")
+		return
 	}
 
 	// Promote staged directory into artifacts/ atomically while token remains marked in-flight.
-	if err := os.Rename(stageDir, artDir); err != nil {
+	if err := qRes.promote(stageDir, artDir); err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to finalize artifact directory")
 		return
 	}
-	qRes.UntrackTemp("staging/" + token)
 	movedToArt = true
 
 	if s.beforeCommitHook != nil {
@@ -885,7 +546,6 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 		return
 	}
 	committed = true
-	qRes.Release()
 	s.enforcePerAppLimit(r.Context(), rel.AppSlug, rel.Kind, ownerScopeForRetention(principal))
 	resp := s.buildResponse(rel)
 	if fields["silent"] != "true" && fields["silent"] != "1" {
@@ -956,7 +616,7 @@ func (s *Server) handleAPIDeleteRelease(w http.ResponseWriter, r *http.Request) 
 	}
 	outcome := s.revokeRelease(r.Context(), token, s.now())
 	if !outcome.AccessRevoked {
-		if strings.Contains(outcome.DBError, store.ErrNotFound.Error()) {
+		if outcome.notFound {
 			writeAPIError(w, http.StatusNotFound, "release not found")
 			return
 		}

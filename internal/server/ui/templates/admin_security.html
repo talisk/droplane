@@ -48,7 +48,7 @@
     <section class="panel" style="border-color: var(--text);">
       <div class="panel-head">
         <h2 class="panel-title">{{template "ico-key"}}<span>一次性备用恢复码（仅展示本次）</span></h2>
-        <button type="button" class="btn btn-secondary btn-xs" onclick="copyRecoveryCodes(this)">{{template "ico-copy"}}<span data-copy-label>复制全部恢复码</span></button>
+        <button type="button" class="btn btn-secondary btn-xs" id="copy-recovery">{{template "ico-copy"}}<span data-copy-label>复制全部恢复码</span></button>
       </div>
       <div class="panel-body">
         <p class="subtitle" style="margin: 0 0 10px;">
@@ -188,11 +188,11 @@
             <div class="policy-row">
               <div>
                 <div class="cell-primary">停用 TOTP 两步验证</div>
-                <div class="cell-secondary">需输入当前 6 位动态码或 8 位恢复码确认。</div>
+                <div class="cell-secondary">需输入当前 6 位动态码或一次性恢复码确认。</div>
               </div>
-              <form method="post" action="/admin/security/2fa/disable" class="inline-form-row" style="margin:0;" onsubmit="return confirm('确认停用 TOTP 两步验证？');">
+              <form method="post" action="/admin/security/2fa/disable" class="inline-form-row" style="margin:0;" data-confirm="确认停用 TOTP 两步验证？">
                 <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
-                <input type="text" name="code" class="input-sm mono" placeholder="动态码/恢复码" style="width: 120px;" required>
+                <input type="text" name="code" class="input-sm mono" placeholder="动态码/恢复码" autocomplete="one-time-code" style="width: min(22ch, 100%);" required>
                 <button type="submit" class="btn btn-danger btn-sm">停用 2FA</button>
               </form>
             </div>
@@ -315,7 +315,7 @@
     <section class="panel">
       <div class="panel-head">
         <h2 class="panel-title">{{template "ico-monitor"}}<span>活跃管理会话</span> <span class="badge">{{len .Sessions}}</span></h2>
-        <form method="post" action="/admin/security/sessions/revoke-others" style="margin:0;" onsubmit="return confirm('确认强制下线除当前浏览器外的全部管理会话？');">
+        <form method="post" action="/admin/security/sessions/revoke-others" style="margin:0;" data-confirm="确认强制下线除当前浏览器外的全部管理会话？">
           <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
           <button type="submit" class="btn btn-danger btn-xs">下线其他全部设备</button>
         </form>
@@ -366,7 +366,14 @@
     <div class="footer">{{template "brand-plane-glyph"}}<span>Droplane Console · {{.Runtime.Version}}{{if and .Runtime.Commit (ne .Runtime.Commit .Runtime.Version)}} ({{shortSHA .Runtime.Commit}}){{end}}</span></div>
   </div>
 
-  <script>
+  <script nonce="{{.CSPNonce}}">
+    document.querySelectorAll('form[data-confirm]').forEach(function(form) {
+      form.addEventListener('submit', function(event) {
+        if (!confirm(form.dataset.confirm)) event.preventDefault();
+      });
+    });
+    var copyButton = document.getElementById("copy-recovery");
+    if (copyButton) copyButton.addEventListener("click", function() { copyRecoveryCodes(this); });
     function copyRecoveryCodes(btn) {
       var items = Array.prototype.slice.call(document.querySelectorAll("#recovery-codes-grid .recovery-code"));
       var text = items.map(function(el) { return el.textContent.trim(); }).join("\n");

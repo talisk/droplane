@@ -89,7 +89,7 @@ func (s *Server) buildRuntimeInfo() adminRuntimeInfo {
 }
 
 func (s *Server) handleAdminIndex(w http.ResponseWriter, r *http.Request) {
-	s.setAdminPageHeaders(w)
+	nonce := s.setAdminPageHeaders(w)
 	ctx := r.Context()
 
 	sess, authed := s.currentAdminSession(r)
@@ -111,6 +111,7 @@ func (s *Server) handleAdminIndex(w http.ResponseWriter, r *http.Request) {
 			tokenLoginAllowed, _ = s.isTokenLoginAllowed(ctx)
 		}
 		_ = s.tmpl.ExecuteTemplate(w, "admin.html", map[string]any{
+			"CSPNonce":          nonce,
 			"Authenticated":     false,
 			"Error":             errMsg,
 			"HasLocalAccount":   hasLocal,
@@ -129,7 +130,11 @@ func (s *Server) handleAdminIndex(w http.ResponseWriter, r *http.Request) {
 	queryFilter := strings.TrimSpace(r.URL.Query().Get("q"))
 	includeClosed := r.URL.Query().Get("all") == "1"
 
-	apps, _ := s.store.ListAppSummaries(ctx, now)
+	apps, err := s.store.ListAppSummaries(ctx, now)
+	if err != nil {
+		http.Error(w, "无法读取项目列表", http.StatusInternalServerError)
+		return
+	}
 	appFilterInList := false
 	for _, a := range apps {
 		if a.AppSlug == appFilter {
@@ -137,7 +142,7 @@ func (s *Server) handleAdminIndex(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	releases, _ := s.store.List(ctx, store.ListFilter{
+	releases, err := s.store.List(ctx, store.ListFilter{
 		AppSlug:       appFilter,
 		Kind:          kindFilter,
 		Query:         queryFilter,
@@ -145,6 +150,10 @@ func (s *Server) handleAdminIndex(w http.ResponseWriter, r *http.Request) {
 		Limit:         500,
 		Now:           now,
 	})
+	if err != nil {
+		http.Error(w, "无法读取版本列表", http.StatusInternalServerError)
+		return
+	}
 	rows := make([]adminReleaseRow, 0, len(releases))
 	for _, item := range releases {
 		isRevoked := item.RevokedAt != nil
@@ -157,15 +166,19 @@ func (s *Server) handleAdminIndex(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	groups, _ := s.store.ListGroupsAt(ctx, appFilter, queryFilter, includeClosed, 100, now)
+	groups, err := s.store.ListGroupsAt(ctx, appFilter, queryFilter, includeClosed, 100, now)
+	if err != nil {
+		http.Error(w, "无法读取合集列表", http.StatusInternalServerError)
+		return
+	}
 	groupRows := make([]adminGroupRow, 0, len(groups))
 	for _, g := range groups {
 		isRevoked := g.RevokedAt != nil
 		isExpired := !isRevoked && g.ExpiresAt != nil && !now.Before(*g.ExpiresAt)
 		resp := s.buildGroupResponse(ctx, g, !includeClosed)
 		activeChildren := 0
-		for _, tok := range g.ReleaseTokens {
-			if child, err := s.store.Get(ctx, tok); err == nil && child.IsActive(now) {
+		for _, child := range resp.Releases {
+			if child.IsActive(now) {
 				activeChildren++
 			}
 		}
@@ -179,7 +192,11 @@ func (s *Server) handleAdminIndex(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	st, _ := s.store.Stats(ctx, now)
+	st, err := s.store.Stats(ctx, now)
+	if err != nil {
+		http.Error(w, "无法读取存储统计", http.StatusInternalServerError)
+		return
+	}
 	storage := s.InspectStorage(ctx)
 	usedBytes := storage.ArtifactDiskBytes
 	if st.TotalBytes > usedBytes {
@@ -197,6 +214,7 @@ func (s *Server) handleAdminIndex(w http.ResponseWriter, r *http.Request) {
 	hasLocal := accErr == nil && acc != nil
 
 	_ = s.tmpl.ExecuteTemplate(w, "admin.html", map[string]any{
+		"CSPNonce":        nonce,
 		"Authenticated":   true,
 		"Session":         sess,
 		"CSRFToken":       sess.CSRFToken,

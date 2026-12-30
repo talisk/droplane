@@ -74,10 +74,11 @@ func (s *Server) handleAdminSkillsPage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/admin", http.StatusSeeOther)
 		return
 	}
-	s.setAdminPageHeaders(w)
+	nonce := s.setAdminPageHeaders(w)
 
 	skills := skill.Catalog()
 	_ = s.tmpl.ExecuteTemplate(w, "admin_skills.html", map[string]any{
+		"CSPNonce":         nonce,
 		"Session":          sess,
 		"CSRFToken":        sess.CSRFToken,
 		"Runtime":          s.buildRuntimeInfo(),

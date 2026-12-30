@@ -169,7 +169,7 @@
     <div class="footer">{{template "brand-plane-glyph"}}<span>Droplane Console · {{.Runtime.Version}}{{if and .Runtime.Commit (ne .Runtime.Commit .Runtime.Version)}} ({{shortSHA .Runtime.Commit}}){{end}}</span></div>
   </div>
 
-  <script>
+  <script nonce="{{.CSPNonce}}">
     (function() {
       function copyText(text, btn) {
         if (!text) return;

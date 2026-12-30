@@ -50,6 +50,7 @@ func (p *tokenPrincipal) AllowsApp(appSlug string) bool {
 
 // RevokeOutcome separates access revocation, file deletion, DB metadata cleanup, and actually reclaimed disk space.
 type RevokeOutcome struct {
+	notFound        bool
 	Token           string `json:"token"`
 	AccessRevoked   bool   `json:"access_revoked"`
 	FilesDeleted    bool   `json:"files_deleted"`
@@ -77,33 +78,42 @@ type BatchRevokeResult struct {
 
 // Server serves the Droplane acceptance hub, public preview routes, REST API, and Admin UI.
 type Server struct {
-	cfg               Config
-	store             *store.Store
-	dataLock          *os.File
-	notifier          *notify.Client
-	oidc              *auth.OIDCClient
-	loginLimiter      *auth.LoginLimiter
-	pwSem             chan struct{} // bounds concurrent PBKDF2 verifications
-	uploadSem         chan struct{} // bounds concurrent heavy upload/parse/extract operations
-	principals        []tokenPrincipal
-	trustedProxies    []netip.Prefix
-	mux               *http.ServeMux
-	tmpl              *template.Template
-	now               func() time.Time
-	startedAt         time.Time
-	stopGC            chan struct{}
-	quotaMu           sync.Mutex
-	reservedBytes     int64
-	activeTempEntries map[string]struct{} // active "tmp/<name>" and "staging/<name>" entries covered by reservedBytes
-	gcMu              sync.Mutex
-	tokenLoginMu      sync.Mutex // serialize token session issuance with web policy changes
-	retentionMu       sync.Mutex
-	inflightMu        sync.RWMutex
-	inflight          map[string]struct{}
-	beforeCommitHook  func()                              // test-only hook invoked right before store.Create
-	removeDirFn       func(string) error                  // injectable in tests to simulate disk cleanup failures
-	clearFileSizeFn   func(context.Context, string) error // injectable in tests to simulate post-delete DB metadata failure
-	freeDiskBytesFn   func(string) (int64, error)         // injectable in tests to simulate low free disk headroom
+	cookieKey        string // process-local, for short-lived challenges and flash cookies only
+	cfg              Config
+	store            *store.Store
+	dataLock         *os.File
+	notifier         *notify.Client
+	oidc             *auth.OIDCClient
+	loginLimiter     *auth.LoginLimiter
+	pwSem            chan struct{} // bounds concurrent PBKDF2 verifications
+	uploadSem        chan struct{} // bounds concurrent heavy upload/parse/extract operations
+	principals       []tokenPrincipal
+	trustedProxies   []netip.Prefix
+	mux              *http.ServeMux
+	tmpl             *template.Template
+	now              func() time.Time
+	startedAt        time.Time
+	stopGC           chan struct{}
+	gcMu             sync.Mutex
+	tokenLoginMu     sync.Mutex // serialize token session issuance with web policy changes
+	retentionMu      sync.Mutex
+	inflightMu       sync.RWMutex
+	inflight         map[string]struct{}
+	beforeCommitHook func()                              // test-only hook invoked right before store.Create
+	removeDirFn      func(string) error                  // injectable in tests to simulate disk cleanup failures
+	clearFileSizeFn  func(context.Context, string) error // injectable in tests to simulate post-delete DB metadata failure
+	freeDiskBytesFn  func(string) (int64, error)         // injectable in tests to simulate low free disk headroom
+
+	quotaMu            sync.Mutex
+	reservedBytes      int64
+	quotaBaseline      int64 // committed and orphan bytes, excluding in-flight reservations
+	quotaBaselineValid bool
+	activeTempEntries  map[string]*quotaReservation // active "tmp/<name>" and "staging/<name>" entries covered by reservedBytes
+	quotaSizeFn        func(string) (int64, error)  // inject disk inspection failures and count scans in tests
+
+	reportMu      sync.Mutex
+	reportSizes   map[string]int64
+	reportUpdated time.Time
 }
 
 // StorageReport summarizes actual disk footprint and reclaimable directories.
@@ -117,11 +127,12 @@ type StorageReport struct {
 
 // New initializes storage, templates, routes, and background GC support.
 func New(cfg Config) (*Server, error) {
-	cfg.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	cfg.BaseURL = strings.TrimSpace(cfg.BaseURL)
 	cfg.PreviewDomain = normalizePreviewDomain(cfg.PreviewDomain)
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	cfg.BaseURL = strings.TrimSuffix(cfg.BaseURL, "/")
 	if cfg.AdminSessionTTL <= 0 {
 		cfg.AdminSessionTTL = 7 * 24 * time.Hour
 	}
@@ -132,6 +143,10 @@ func New(cfg Config) (*Server, error) {
 		cfg.OIDC.RedirectURL = cfg.BaseURL + "/admin/auth/oidc/callback"
 	}
 
+	cookieKey, err := auth.RandomTokenBase64URL(32)
+	if err != nil {
+		return nil, fmt.Errorf("create transient cookie key: %w", err)
+	}
 	var oidcClient *auth.OIDCClient
 	if cfg.OIDC.Enabled() {
 		var err error
@@ -253,9 +268,10 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:      cfg,
-		store:    st,
-		dataLock: dataLock,
+		cookieKey: cookieKey,
+		cfg:       cfg,
+		store:     st,
+		dataLock:  dataLock,
 		notifier: &notify.Client{
 			WebhookURL: cfg.WebhookURL,
 			BarkURL:    cfg.BarkURL,
@@ -271,7 +287,8 @@ func New(cfg Config) (*Server, error) {
 		now:               func() time.Time { return time.Now().UTC() },
 		startedAt:         time.Now().UTC(),
 		stopGC:            make(chan struct{}),
-		activeTempEntries: make(map[string]struct{}),
+		activeTempEntries: make(map[string]*quotaReservation),
+		quotaSizeFn:       strictDirSize,
 		inflight:          make(map[string]struct{}),
 		removeDirFn:       os.RemoveAll,
 		clearFileSizeFn:   st.ClearReleaseFileSize,
@@ -405,6 +422,12 @@ func (s *Server) Close() error {
 // StartupWarnings returns non-fatal operational advisories to log when starting `droplane serve`.
 func (s *Server) StartupWarnings() []string {
 	var warnings []string
+	if oidc := s.cfg.OIDC; oidc.Enabled() && !oidc.HasAllowlist() {
+		warnings = append(warnings, "no OIDC allowlist: any user admitted by the identity provider can administer Droplane. Set DROPLANE_OIDC_ALLOWED_GROUPS, DROPLANE_OIDC_ALLOWED_SUBJECTS or DROPLANE_OIDC_ALLOWED_EMAILS")
+	}
+	if len(s.cfg.DataEncryptionKey) < 32 {
+		warnings = append(warnings, "use a separate random DROPLANE_DATA_ENCRYPTION_KEY of at least 32 characters for TOTP secrets. Migrate existing secrets before changing keys")
+	}
 	if allowed, _ := s.isTokenLoginAllowed(context.Background()); allowed {
 		warnings = append(warnings, "admin token web login is enabled and does not require TOTP; after verifying another login method, disable it in /admin/security or set DROPLANE_ADMIN_ALLOW_TOKEN_LOGIN=false")
 	}
@@ -647,48 +670,27 @@ func (s *Server) RunGC(ctx context.Context) (purged int, reclaimed int64, err er
 		}
 	}
 
-	// Clean any orphan folders in artifacts/ that do not exist in SQLite and are not in-flight.
-	entries, readErr := os.ReadDir(filepath.Join(s.cfg.DataDir, "artifacts"))
-	if readErr != nil {
-		if firstErr == nil {
-			firstErr = readErr
+	orphans, inspectErr := s.orphanArtifactDirs(ctx)
+	if inspectErr != nil && firstErr == nil {
+		firstErr = inspectErr
+	}
+	for _, name := range orphans {
+		if s.isInflight(name) {
+			continue
 		}
-	} else {
-		for _, e := range entries {
-			if !e.IsDir() {
-				continue
+		dir := s.artifactDir(name)
+		sz := dirSize(dir)
+		if rmErr := s.removeDir(dir); rmErr != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("remove orphan %s: %s", shortToken(name), sanitizeErrorForLog(rmErr, s.cfg.DataDir))
 			}
-			name := e.Name()
-			if s.isInflight(name) {
-				continue
-			}
-			_, getErr := s.store.Get(ctx, name)
-			if getErr != nil && !errors.Is(getErr, store.ErrNotFound) {
-				if firstErr == nil {
-					firstErr = getErr
-				}
-				continue
-			}
-			if errors.Is(getErr, store.ErrNotFound) {
-				// Re-check in-flight state before removing to prevent racing with an active publish.
-				if s.isInflight(name) {
-					continue
-				}
-				dir := filepath.Join(s.cfg.DataDir, "artifacts", name)
-				sz := dirSize(dir)
-				if rmErr := s.removeDir(dir); rmErr != nil {
-					if firstErr == nil {
-						firstErr = fmt.Errorf("remove orphan %s: %s", shortToken(name), sanitizeErrorForLog(rmErr, s.cfg.DataDir))
-					}
-					continue
-				}
-				if _, stillErr := os.Stat(dir); os.IsNotExist(stillErr) {
-					purged++
-					reclaimed += sz
-				} else if firstErr == nil {
-					firstErr = fmt.Errorf("orphan directory %s still exists after removal", shortToken(name))
-				}
-			}
+			continue
+		}
+		if _, stillErr := os.Stat(dir); os.IsNotExist(stillErr) {
+			purged++
+			reclaimed += sz
+		} else if firstErr == nil {
+			firstErr = fmt.Errorf("orphan directory %s still exists after removal", shortToken(name))
 		}
 	}
 
@@ -703,23 +705,66 @@ func (s *Server) RunGC(ctx context.Context) (purged int, reclaimed int64, err er
 	return purged, reclaimed, firstErr
 }
 
-// InspectStorage audits actual disk usage under DataDir/artifacts and SQLite files.
-func (s *Server) InspectStorage(ctx context.Context) StorageReport {
-	var rep StorageReport
-	activeSet, err := s.store.ListActiveTokenSet(ctx, s.now())
+// orphanArtifactDirs reads directory membership before querying SQLite.
+// Newly promoted directories are either in-flight or already committed when
+// we collect candidates. A failed batch lookup must never produce orphans.
+func (s *Server) orphanArtifactDirs(ctx context.Context) ([]string, error) {
+	entries, err := os.ReadDir(filepath.Join(s.cfg.DataDir, "artifacts"))
 	if err != nil {
-		activeSet = map[string]struct{}{}
+		return nil, err
 	}
+	candidates := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() && !s.isInflight(entry.Name()) {
+			candidates = append(candidates, entry.Name())
+		}
+	}
+	existing, err := s.store.ExistingReleaseTokens(ctx, candidates)
+	if err != nil {
+		return nil, err
+	}
+	orphans := candidates[:0]
+	for _, name := range candidates {
+		if _, ok := existing[name]; !ok {
+			orphans = append(orphans, name)
+		}
+	}
+	return orphans, nil
+}
+
+// InspectStorage rechecks release state and directory membership on every
+// call. Published trees are immutable, so repeated dashboard loads can reuse
+// their sizes briefly. This display cache never authorizes a quota grant.
+func (s *Server) InspectStorage(ctx context.Context) StorageReport {
+	s.reportMu.Lock()
+	defer s.reportMu.Unlock()
+
+	var rep StorageReport
 	artRoot := filepath.Join(s.cfg.DataDir, "artifacts")
 	if entries, err := os.ReadDir(artRoot); err == nil {
+		now := s.now()
+		active, lookupErr := s.store.ListActiveTokenSet(ctx, now)
+		if s.reportSizes == nil || now.Before(s.reportUpdated) || now.Sub(s.reportUpdated) >= 30*time.Second {
+			s.reportUpdated = now
+			s.reportSizes = make(map[string]int64, len(entries))
+		}
 		for _, e := range entries {
 			if !e.IsDir() {
 				continue
 			}
-			sz := dirSize(filepath.Join(artRoot, e.Name()))
+			name := e.Name()
+			_, live := active[name]
+			sz, ok := s.reportSizes[name]
+			if !live || !ok {
+				var err error
+				sz, err = strictDirSize(filepath.Join(artRoot, name))
+				if live && err == nil {
+					s.reportSizes[name] = sz
+				}
+			}
 			rep.ArtifactDirCount++
 			rep.ArtifactDiskBytes += sz
-			if _, ok := activeSet[e.Name()]; !ok && !s.isInflight(e.Name()) {
+			if lookupErr == nil && !live && !s.isInflight(name) {
 				rep.ReclaimableDirs++
 				rep.ReclaimableBytes += sz
 			}
@@ -742,6 +787,7 @@ func (s *Server) revokeRelease(ctx context.Context, token string, now time.Time)
 
 	out := RevokeOutcome{Token: token}
 	if err := s.store.Revoke(ctx, token, now); err != nil {
+		out.notFound = errors.Is(err, store.ErrNotFound)
 		out.DBError = sanitizeErrorForLog(err, s.cfg.DataDir)
 		return out
 	}
@@ -1049,18 +1095,6 @@ func (s *Server) authenticateAPI(r *http.Request) (*tokenPrincipal, bool) {
 	return nil, false
 }
 
-func (s *Server) isUploadToken(candidate string) bool {
-	if s.isAdminToken(candidate) {
-		return true
-	}
-	for i := range s.principals {
-		if subtle.ConstantTimeCompare([]byte(candidate), []byte(s.principals[i].Secret)) == 1 {
-			return true
-		}
-	}
-	return false
-}
-
 func extractBearer(r *http.Request) string {
 	authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
 	if len(authHdr) > 7 && strings.EqualFold(authHdr[:7], "Bearer ") {
@@ -1070,342 +1104,6 @@ func extractBearer(r *http.Request) string {
 		return tok
 	}
 	return ""
-}
-
-// quotaReservation tracks reserved bytes and tracked temporary/staging entries for a single in-flight upload
-// and releases them on completion or error.
-type quotaReservation struct {
-	srv      *Server
-	reserved int64
-	tracked  map[string]struct{}
-	released bool
-}
-
-var (
-	errQuotaExceeded    = errors.New("storage quota exceeded")
-	errQuotaUnavailable = errors.New("storage quota stats unavailable")
-)
-
-func strictDirSize(root string) (int64, error) {
-	var total int64
-	err := filepath.Walk(root, func(_ string, info os.FileInfo, err error) error {
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
-			return err
-		}
-		if info != nil && !info.IsDir() {
-			total += info.Size()
-		}
-		return nil
-	})
-	if err != nil {
-		return 0, err
-	}
-	return total, nil
-}
-
-// currentQuotaDiskUsageLocked separates committed artifacts, untracked orphan files in tmp/ & staging/,
-// and disk bytes currently written under tracked activeTempEntries so orphan files can NEVER cancel out
-// not-yet-written active reservations.
-func (s *Server) currentQuotaDiskUsageLocked(ctx context.Context) (committed, orphanDisk, trackedDisk int64, err error) {
-	st, err := s.store.Stats(ctx, s.now())
-	if err != nil {
-		return 0, 0, 0, fmt.Errorf("%w: %v", errQuotaUnavailable, err)
-	}
-	artDisk, err := strictDirSize(filepath.Join(s.cfg.DataDir, "artifacts"))
-	if err != nil {
-		return 0, 0, 0, fmt.Errorf("%w: inspect artifacts: %v", errQuotaUnavailable, err)
-	}
-	committed = st.TotalBytes
-	if artDisk > committed {
-		committed = artDisk
-	}
-	for _, sub := range []string{"tmp", "staging"} {
-		subRoot := filepath.Join(s.cfg.DataDir, sub)
-		entries, readErr := os.ReadDir(subRoot)
-		if readErr != nil {
-			if os.IsNotExist(readErr) {
-				continue
-			}
-			return 0, 0, 0, fmt.Errorf("%w: inspect %s: %v", errQuotaUnavailable, sub, readErr)
-		}
-		for _, e := range entries {
-			entryPath := filepath.Join(subRoot, e.Name())
-			var sz int64
-			if e.IsDir() {
-				dirSz, dirErr := strictDirSize(entryPath)
-				if dirErr != nil {
-					return 0, 0, 0, fmt.Errorf("%w: inspect %s: %v", errQuotaUnavailable, sub, dirErr)
-				}
-				sz = dirSz
-			} else {
-				fi, infoErr := e.Info()
-				if infoErr != nil {
-					if os.IsNotExist(infoErr) {
-						continue
-					}
-					return 0, 0, 0, fmt.Errorf("%w: inspect %s: %v", errQuotaUnavailable, sub, infoErr)
-				}
-				sz = fi.Size()
-			}
-			if _, active := s.activeTempEntries[sub+"/"+e.Name()]; active {
-				trackedDisk += sz
-			} else {
-				orphanDisk += sz
-			}
-		}
-	}
-	return committed, orphanDisk, trackedDisk, nil
-}
-
-// TrackTemp registers a top-level entry under DataDir/tmp or DataDir/staging (e.g. "tmp/upload-123" or "staging/<tok>")
-// as owned by this active reservation so it is accounted under active reservations rather than orphanDisk.
-func (q *quotaReservation) TrackTemp(rel string) {
-	if q == nil || q.srv == nil || rel == "" {
-		return
-	}
-	q.srv.quotaMu.Lock()
-	if !q.released {
-		if q.tracked == nil {
-			q.tracked = make(map[string]struct{})
-		}
-		q.tracked[rel] = struct{}{}
-		q.srv.activeTempEntries[rel] = struct{}{}
-	}
-	q.srv.quotaMu.Unlock()
-}
-
-// UntrackTemp removes a previously tracked entry after it has been deleted or moved out of tmp/staging.
-func (q *quotaReservation) UntrackTemp(rel string) {
-	if q == nil || q.srv == nil || rel == "" {
-		return
-	}
-	q.srv.quotaMu.Lock()
-	delete(q.tracked, rel)
-	delete(q.srv.activeTempEntries, rel)
-	q.srv.quotaMu.Unlock()
-}
-
-// quotaStreamWriter incrementally reserves storage quota BEFORE each write chunk reaches disk,
-// bounding peak disk footprint even for unknown-length chunked/io.Pipe uploads.
-type quotaStreamWriter struct {
-	ctx       context.Context
-	qRes      *quotaReservation
-	written   int64
-	chunkStep int64
-}
-
-func (w *quotaStreamWriter) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	nextWritten := w.written + int64(len(p))
-	if w.qRes != nil && nextWritten > w.qRes.reserved {
-		target := nextWritten
-		if w.chunkStep > 0 {
-			rem := target % w.chunkStep
-			if rem != 0 {
-				target += w.chunkStep - rem
-			}
-			if maxS := w.qRes.srv.cfg.MaxStorageBytes; maxS > 0 && target > maxS && nextWritten <= maxS {
-				target = nextWritten
-			}
-		}
-		if err := w.qRes.Adjust(w.ctx, target); err != nil {
-			if target > nextWritten {
-				if err2 := w.qRes.Adjust(w.ctx, nextWritten); err2 == nil {
-					w.written = nextWritten
-					return len(p), nil
-				}
-			}
-			return 0, err
-		}
-	}
-	w.written = nextWritten
-	return len(p), nil
-}
-
-func (s *Server) reserveQuota(ctx context.Context, bytesNeeded int64) (*quotaReservation, error) {
-	if bytesNeeded < 0 {
-		bytesNeeded = 0
-	}
-	qr := &quotaReservation{srv: s}
-	if s.cfg.MaxStorageBytes <= 0 && s.cfg.MinFreeDiskBytes <= 0 {
-		return qr, nil
-	}
-	if err := qr.Adjust(ctx, bytesNeeded); err != nil {
-		return nil, err
-	}
-	return qr, nil
-}
-
-func (s *Server) quotaActiveFootprintLocked(trackedDisk int64) int64 {
-	if trackedDisk > s.reservedBytes {
-		return trackedDisk
-	}
-	return s.reservedBytes
-}
-
-func (q *quotaReservation) Adjust(ctx context.Context, newTotal int64) error {
-	if q == nil || q.srv == nil || (q.srv.cfg.MaxStorageBytes <= 0 && q.srv.cfg.MinFreeDiskBytes <= 0) {
-		return nil
-	}
-	if newTotal < 0 {
-		newTotal = 0
-	}
-	s := q.srv
-
-	tryReserve := func() (bool, error) {
-		s.quotaMu.Lock()
-		defer s.quotaMu.Unlock()
-		if q.released {
-			return false, fmt.Errorf("quota reservation already released")
-		}
-		committed, orphanDisk, trackedDisk, err := s.currentQuotaDiskUsageLocked(ctx)
-		if err != nil {
-			return false, err
-		}
-		delta := newTotal - q.reserved
-		if delta > 0 {
-			activeFootprint := s.quotaActiveFootprintLocked(trackedDisk)
-			if s.cfg.MaxStorageBytes > 0 && committed+orphanDisk+activeFootprint+delta > s.cfg.MaxStorageBytes {
-				return false, nil
-			}
-			if s.cfg.MinFreeDiskBytes > 0 {
-				freeBytes, freeErr := s.freeDiskBytes(s.cfg.DataDir)
-				if freeErr != nil {
-					return false, fmt.Errorf("%w: inspect free disk space: %v", errQuotaUnavailable, freeErr)
-				}
-				unwritten := s.reservedBytes - trackedDisk
-				if unwritten < 0 {
-					unwritten = 0
-				}
-				if freeBytes-unwritten-delta < s.cfg.MinFreeDiskBytes {
-					return false, nil
-				}
-			}
-		}
-		s.reservedBytes += delta
-		q.reserved = newTotal
-		return true, nil
-	}
-
-	ok, err := tryReserve()
-	if err != nil {
-		return err
-	}
-	if ok {
-		return nil
-	}
-
-	// Attempt one GC pass outside quotaMu to reclaim expired/revoked files before rejecting.
-	_, _, _ = s.RunGC(ctx)
-
-	ok, err = tryReserve()
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return errQuotaExceeded
-	}
-	return nil
-}
-
-// ReserveUpTo atomically reserves up to preferredTotal (at least minRequiredTotal) within both
-// MaxStorageBytes and MinFreeDiskBytes, returning the exact granted total so external tools such
-// as zsign can be hard-capped to the exact pre-reserved disk budget.
-func (q *quotaReservation) ReserveUpTo(ctx context.Context, preferredTotal, minRequiredTotal int64) (int64, error) {
-	if q == nil || q.srv == nil || (q.srv.cfg.MaxStorageBytes <= 0 && q.srv.cfg.MinFreeDiskBytes <= 0) {
-		return preferredTotal, nil
-	}
-	if preferredTotal < minRequiredTotal {
-		preferredTotal = minRequiredTotal
-	}
-	s := q.srv
-
-	tryGrant := func() (int64, bool, error) {
-		s.quotaMu.Lock()
-		defer s.quotaMu.Unlock()
-		if q.released {
-			return 0, false, fmt.Errorf("quota reservation already released")
-		}
-		committed, orphanDisk, trackedDisk, err := s.currentQuotaDiskUsageLocked(ctx)
-		if err != nil {
-			return 0, false, err
-		}
-		maxAllowedTotal := preferredTotal
-		if s.cfg.MaxStorageBytes > 0 {
-			activeFootprint := s.quotaActiveFootprintLocked(trackedDisk)
-			availDelta := s.cfg.MaxStorageBytes - (committed + orphanDisk + activeFootprint)
-			capTotal := q.reserved + availDelta
-			if capTotal < maxAllowedTotal {
-				maxAllowedTotal = capTotal
-			}
-		}
-		if s.cfg.MinFreeDiskBytes > 0 {
-			freeBytes, freeErr := s.freeDiskBytes(s.cfg.DataDir)
-			if freeErr != nil {
-				return 0, false, fmt.Errorf("%w: inspect free disk space: %v", errQuotaUnavailable, freeErr)
-			}
-			unwritten := s.reservedBytes - trackedDisk
-			if unwritten < 0 {
-				unwritten = 0
-			}
-			availDelta := freeBytes - unwritten - s.cfg.MinFreeDiskBytes
-			capTotal := q.reserved + availDelta
-			if capTotal < maxAllowedTotal {
-				maxAllowedTotal = capTotal
-			}
-		}
-		if maxAllowedTotal < minRequiredTotal {
-			return 0, false, nil
-		}
-		delta := maxAllowedTotal - q.reserved
-		s.reservedBytes += delta
-		q.reserved = maxAllowedTotal
-		return maxAllowedTotal, true, nil
-	}
-
-	granted, ok, err := tryGrant()
-	if err != nil {
-		return 0, err
-	}
-	if ok {
-		return granted, nil
-	}
-
-	_, _, _ = s.RunGC(ctx)
-
-	granted, ok, err = tryGrant()
-	if err != nil {
-		return 0, err
-	}
-	if !ok {
-		return 0, errQuotaExceeded
-	}
-	return granted, nil
-}
-
-func (q *quotaReservation) Release() {
-	if q == nil || q.srv == nil {
-		return
-	}
-	q.srv.quotaMu.Lock()
-	if !q.released {
-		q.srv.reservedBytes -= q.reserved
-		if q.srv.reservedBytes < 0 {
-			q.srv.reservedBytes = 0
-		}
-		for rel := range q.tracked {
-			delete(q.srv.activeTempEntries, rel)
-		}
-		q.tracked = nil
-		q.reserved = 0
-		q.released = true
-	}
-	q.srv.quotaMu.Unlock()
 }
 
 func (s *Server) buildResponse(r *model.Release) model.ReleaseResponse {

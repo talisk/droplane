@@ -17,7 +17,7 @@
         <span class="brand-env">2FA</span>
       </div>
       <p class="subtitle" style="margin-bottom: 18px;">
-        账号 <strong style="color: var(--text);">{{.Username}}</strong> 已启用 TOTP 两步验证。请输入验证器生成的 6 位动态码，或输入 8 位一次性恢复码（<code>XXXX-XXXX</code>）。
+        账号 <strong style="color: var(--text);">{{.Username}}</strong> 已启用 TOTP 两步验证。请输入验证器生成的 6 位动态码，或输入一次性恢复码（<code>XXXX-XXXX-XXXX-XXXX</code>，旧版 8 位码仍可用）。
       </p>
 
       {{if .Error}}

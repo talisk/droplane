@@ -19,8 +19,8 @@ import (
 
 func TestAdminSkillsConsoleAndDownloads(t *testing.T) {
 	const (
-		adminTok  = "admin-secret-token-0123456789"
-		uploadTok = "upload-only-token-0123456789"
+		adminTok  = testAdminToken
+		uploadTok = testUploadToken
 	)
 	srv, _ := newTestServer(t, nil)
 
@@ -231,7 +231,7 @@ func TestSkillBindCommand_PortableBashAndEmptyGuard(t *testing.T) {
 
 func TestAPIWhoAmI_AndPlaceholderPreviewDomainValidation(t *testing.T) {
 	srv, _ := newTestServer(t, func(c *Config) {
-		c.UploadTokens = []string{"app2+app1:scoped-upload-secret-0123456789"}
+		c.UploadTokens = []string{"app2+app1:scoped-upload-secret-test-0123456789"}
 	})
 
 	// 1. Unauthenticated / invalid token -> 401.
@@ -251,7 +251,7 @@ func TestAPIWhoAmI_AndPlaceholderPreviewDomainValidation(t *testing.T) {
 	// 2. Preview subdomain must still return 404.
 	prevReq := httptest.NewRequest(http.MethodGet, "https://probe.p.example.com/api/v1/auth/whoami", nil)
 	prevReq.Host = "probe.p.example.com"
-	prevReq.Header.Set("Authorization", "Bearer admin-secret-token-0123456789")
+	prevReq.Header.Set("Authorization", "Bearer "+testAdminToken)
 	prevRec := httptest.NewRecorder()
 	srv.ServeHTTP(prevRec, prevReq)
 	if prevRec.Code != http.StatusNotFound {
@@ -261,7 +261,7 @@ func TestAPIWhoAmI_AndPlaceholderPreviewDomainValidation(t *testing.T) {
 	// 3. Admin token -> role=admin, can_resign=true.
 	admReq := httptest.NewRequest(http.MethodGet, "https://drop.example.com/api/v1/auth/whoami", nil)
 	admReq.Host = "drop.example.com"
-	admReq.Header.Set("Authorization", "Bearer admin-secret-token-0123456789")
+	admReq.Header.Set("Authorization", "Bearer "+testAdminToken)
 	admRec := httptest.NewRecorder()
 	srv.ServeHTTP(admRec, admReq)
 	if admRec.Code != http.StatusOK {
@@ -278,7 +278,7 @@ func TestAPIWhoAmI_AndPlaceholderPreviewDomainValidation(t *testing.T) {
 	// 4. Scoped upload token -> role=upload, sorted allowed_apps.
 	upReq := httptest.NewRequest(http.MethodGet, "https://drop.example.com/api/v1/auth/whoami", nil)
 	upReq.Host = "drop.example.com"
-	upReq.Header.Set("Authorization", "Bearer scoped-upload-secret-0123456789")
+	upReq.Header.Set("Authorization", "Bearer scoped-upload-secret-test-0123456789")
 	upRec := httptest.NewRecorder()
 	srv.ServeHTTP(upRec, upReq)
 	if upRec.Code != http.StatusOK {
@@ -301,7 +301,7 @@ func TestAPIWhoAmI_AndPlaceholderPreviewDomainValidation(t *testing.T) {
 		BaseURL:       "https://drop.myrealteam.dev",
 		PreviewDomain: "p.example.com",
 		DataDir:       t.TempDir(),
-		AdminToken:    "admin-secret-token-0123456789",
+		AdminToken:    testAdminToken,
 	}
 	if err := badCfg.Validate(); err == nil || !strings.Contains(err.Error(), "placeholder") {
 		t.Fatalf("expected placeholder preview domain error, got %v", err)

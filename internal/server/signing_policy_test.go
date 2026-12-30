@@ -17,8 +17,8 @@ import (
 )
 
 func TestTrollStorePublicationPolicy(t *testing.T) {
-	const token = "upload-only-token-0123456789"
-	const signToken = "scoped-sign-token-0123456789"
+	const token = testUploadToken
+	const signToken = "scoped-sign-token-test-0123456789"
 	t.Setenv("DROPLANE_ALLOW_TROLLSTORE", "typo")
 	if err := DefaultConfig().Validate(); err == nil || !strings.Contains(err.Error(), "DROPLANE_ALLOW_TROLLSTORE") {
 		t.Fatalf("invalid policy should prevent startup, got %v", err)
@@ -91,7 +91,7 @@ func TestSigningMaterialWarningsAndRuntimeChecks(t *testing.T) {
 	if err := os.WriteFile(z.P12Path, []byte("fixture-key"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	const token = "unscoped-sign-token-0123456789"
+	const token = "unscoped-sign-token-test-0123456789"
 	srv, now := newTestServer(t, func(c *Config) {
 		c.SignTokens = []string{token}
 		c.ZSign = z

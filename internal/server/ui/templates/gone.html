@@ -19,8 +19,8 @@
     <div class="card">
       <div class="state-emblem">{{template "ico-link-off"}}</div>
       <div class="mono muted" style="letter-spacing:0.06em; text-transform:uppercase; margin-bottom:8px;">HTTP 410 · GONE</div>
-      <h1 class="title">{{if .Revoked}}该验收版本已被撤销{{else}}该验收链接已过期{{end}}</h1>
-      <p class="subtitle" style="margin-top:10px; line-height:1.6;">对应产物已按生命周期策略下线并从服务器清理，请联系开发者获取最新验收链接或二维码。</p>
+      <h1 class="title">{{if .Unavailable}}该合集已无可用版本{{else if .Revoked}}该验收版本已被撤销{{else}}该验收链接已过期{{end}}</h1>
+      <p class="subtitle" style="margin-top:10px; line-height:1.6;">请联系开发者获取最新验收链接或二维码。</p>
     </div>
     <div class="footer">{{template "brand-plane-glyph"}}<span>Droplane</span></div>
   </div>

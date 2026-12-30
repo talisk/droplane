@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"errors"
 	"fmt"
@@ -20,11 +21,11 @@ import (
 )
 
 const (
-	cookieAdminSession   = "droplane_admin"
-	cookie2FAChallenge   = "droplane_2fa"
-	cookie2FASetup       = "droplane_2fa_setup"
-	cookieOIDCState      = "droplane_oidc_state"
-	cookieRecoveryFlash  = "droplane_rc_flash"
+	cookieAdminSession   = "__Host-droplane_admin"
+	cookie2FAChallenge   = "__Host-droplane_2fa"
+	cookie2FASetup       = "__Host-droplane_2fa_setup"
+	cookieOIDCState      = "__Host-droplane_oidc_state"
+	cookieRecoveryFlash  = "__Host-droplane_rc_flash"
 	totpSecretPurpose    = "admin-totp-secret"
 	max2FAChallengeTries = 5
 )
@@ -165,9 +166,7 @@ func (s *Server) clientIP(r *http.Request) string {
 		// so attacker-injected malformed tokens cannot skip over proxy hops.
 		var chain []string
 		for _, hdr := range r.Header.Values("X-Forwarded-For") {
-			for _, part := range strings.Split(hdr, ",") {
-				chain = append(chain, part)
-			}
+			chain = append(chain, strings.Split(hdr, ",")...)
 		}
 		if len(chain) > 0 {
 			var fallback netip.Addr
@@ -260,7 +259,7 @@ func (s *Server) isTokenLoginAllowed(ctx context.Context) (allowed bool, envForc
 }
 
 func (s *Server) currentAdminSession(r *http.Request) (*store.AdminSession, bool) {
-	c, err := r.Cookie(cookieAdminSession)
+	c, err := r.Cookie(s.adminCookieName(cookieAdminSession))
 	if err != nil || strings.TrimSpace(c.Value) == "" {
 		return nil, false
 	}
@@ -333,13 +332,30 @@ func (s *Server) buildAdminSession(r *http.Request, subject, displayName, authMe
 	return rawToken, sess, nil
 }
 
+// The __Host- prefix requires Secure, Path=/ and no Domain. Plain HTTP is
+// available only on loopback and keeps the narrower /admin cookie paths.
+func (s *Server) adminCookieName(name string) string {
+	if !s.isHTTPS() {
+		return strings.TrimPrefix(name, "__Host-")
+	}
+	return name
+}
+
+func (s *Server) setAdminCookie(w http.ResponseWriter, c *http.Cookie) {
+	c.Name = s.adminCookieName(c.Name)
+	c.Secure = s.isHTTPS()
+	if c.Secure {
+		c.Path = "/"
+	}
+	http.SetCookie(w, c)
+}
+
 func (s *Server) setAdminSessionCookie(w http.ResponseWriter, rawToken string) {
-	http.SetCookie(w, &http.Cookie{
+	s.setAdminCookie(w, &http.Cookie{
 		Name:     cookieAdminSession,
 		Value:    rawToken,
 		Path:     "/admin",
 		HttpOnly: true,
-		Secure:   s.isHTTPS(),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(s.cfg.AdminSessionTTL.Seconds()),
 	})
@@ -358,12 +374,11 @@ func (s *Server) issueAdminSession(w http.ResponseWriter, r *http.Request, subje
 }
 
 func (s *Server) clearCookie(w http.ResponseWriter, name, path string, sameSite http.SameSite) {
-	http.SetCookie(w, &http.Cookie{
+	s.setAdminCookie(w, &http.Cookie{
 		Name:     name,
 		Value:    "",
 		Path:     path,
 		HttpOnly: true,
-		Secure:   s.isHTTPS(),
 		SameSite: sameSite,
 		MaxAge:   -1,
 	})
@@ -432,7 +447,7 @@ func (s *Server) requireAdminPost(w http.ResponseWriter, r *http.Request) (*stor
 	return sess, true
 }
 
-func (s *Server) setAdminPageHeaders(w http.ResponseWriter) {
+func (s *Server) setAdminPageHeaders(w http.ResponseWriter) string {
 	setPublicPrivacyHeaders(w)
 	// Admin pages submit same-origin POST forms; "no-referrer" causes browsers
 	// (Safari/Chrome per Fetch spec) to send "Origin: null" on form POSTs.
@@ -440,9 +455,11 @@ func (s *Server) setAdminPageHeaders(w http.ResponseWriter) {
 	// the real Origin header for same-origin CSRF checks.
 	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+	nonce := rand.Text()
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'nonce-"+nonce+"'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	return nonce
 }
 
 func (s *Server) verifyPasswordBounded(password, hash string) bool {
@@ -531,7 +548,7 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 				http.Redirect(w, r, "/admin?local=1&err="+url.QueryEscape("无法创建 2FA 验证会话"), http.StatusSeeOther)
 				return
 			}
-			sealed, err := auth.SealJSON(s.cfg.AdminToken, "admin-2fa-challenge", pending2FAChallenge{
+			sealed, err := auth.SealJSON(s.cookieKey, "admin-2fa-challenge", pending2FAChallenge{
 				ChallengeID:       challengeID,
 				Username:          acc.Username,
 				CredentialVersion: acc.CredentialVersion,
@@ -540,12 +557,11 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 				http.Redirect(w, r, "/admin?local=1&err="+url.QueryEscape("无法创建 2FA 验证会话"), http.StatusSeeOther)
 				return
 			}
-			http.SetCookie(w, &http.Cookie{
+			s.setAdminCookie(w, &http.Cookie{
 				Name:     cookie2FAChallenge,
 				Value:    sealed,
 				Path:     "/admin",
 				HttpOnly: true,
-				Secure:   s.isHTTPS(),
 				SameSite: http.SameSiteStrictMode,
 				MaxAge:   300,
 			})
@@ -587,20 +603,20 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdmin2FAPage(w http.ResponseWriter, r *http.Request) {
-	s.setAdminPageHeaders(w)
+	nonce := s.setAdminPageHeaders(w)
 	if s.isOIDCOnly() {
 		s.clearCookie(w, cookie2FAChallenge, "/admin", http.SameSiteStrictMode)
 		http.Redirect(w, r, "/admin?err="+url.QueryEscape("当前已启用强制 OIDC SSO 模式"), http.StatusSeeOther)
 		return
 	}
-	c, err := r.Cookie(cookie2FAChallenge)
+	c, err := r.Cookie(s.adminCookieName(cookie2FAChallenge))
 	if err != nil {
 		http.Redirect(w, r, "/admin?local=1", http.StatusSeeOther)
 		return
 	}
 	var ch pending2FAChallenge
 	now := s.now()
-	if err := auth.OpenJSON(s.cfg.AdminToken, "admin-2fa-challenge", c.Value, now, &ch); err != nil || ch.ChallengeID == "" {
+	if err := auth.OpenJSON(s.cookieKey, "admin-2fa-challenge", c.Value, now, &ch); err != nil || ch.ChallengeID == "" {
 		s.clearCookie(w, cookie2FAChallenge, "/admin", http.SameSiteStrictMode)
 		http.Redirect(w, r, "/admin?local=1&err="+url.QueryEscape("两步验证会话已过期，请重新输入密码"), http.StatusSeeOther)
 		return
@@ -611,6 +627,7 @@ func (s *Server) handleAdmin2FAPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.tmpl.ExecuteTemplate(w, "admin_2fa.html", map[string]any{
+		"CSPNonce": nonce,
 		"Username": ch.Username,
 		"Error":    r.URL.Query().Get("err"),
 	})
@@ -642,13 +659,13 @@ func (s *Server) handleAdmin2FAVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	c, err := r.Cookie(cookie2FAChallenge)
+	c, err := r.Cookie(s.adminCookieName(cookie2FAChallenge))
 	if err != nil {
 		http.Redirect(w, r, "/admin?local=1&err="+url.QueryEscape("验证会话已过期，请重新登录"), http.StatusSeeOther)
 		return
 	}
 	var ch pending2FAChallenge
-	if err := auth.OpenJSON(s.cfg.AdminToken, "admin-2fa-challenge", c.Value, now, &ch); err != nil || ch.ChallengeID == "" {
+	if err := auth.OpenJSON(s.cookieKey, "admin-2fa-challenge", c.Value, now, &ch); err != nil || ch.ChallengeID == "" {
 		s.clearCookie(w, cookie2FAChallenge, "/admin", http.SameSiteStrictMode)
 		http.Redirect(w, r, "/admin?local=1&err="+url.QueryEscape("验证会话已过期，请重新登录"), http.StatusSeeOther)
 		return
@@ -771,7 +788,7 @@ func (s *Server) handleAdminOIDCLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sealed, err := auth.SealJSON(s.cfg.AdminToken, "admin-oidc-state", oidcStateCookie{
+	sealed, err := auth.SealJSON(s.cookieKey, "admin-oidc-state", oidcStateCookie{
 		State:        state,
 		Nonce:        nonce,
 		CodeVerifier: verifier,
@@ -780,12 +797,11 @@ func (s *Server) handleAdminOIDCLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
+	s.setAdminCookie(w, &http.Cookie{
 		Name:     cookieOIDCState,
 		Value:    sealed,
 		Path:     "/admin/auth/oidc",
 		HttpOnly: true,
-		Secure:   s.isHTTPS(),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   600,
 	})
@@ -805,13 +821,13 @@ func (s *Server) handleAdminOIDCCallback(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	c, err := r.Cookie(cookieOIDCState)
+	c, err := r.Cookie(s.adminCookieName(cookieOIDCState))
 	if err != nil {
 		http.Redirect(w, r, "/admin?local=1&err="+url.QueryEscape("OIDC 状态 Cookie 缺失或已过期，请重试"), http.StatusSeeOther)
 		return
 	}
 	var st oidcStateCookie
-	if err := auth.OpenJSON(s.cfg.AdminToken, "admin-oidc-state", c.Value, s.now(), &st); err != nil {
+	if err := auth.OpenJSON(s.cookieKey, "admin-oidc-state", c.Value, s.now(), &st); err != nil {
 		http.Redirect(w, r, "/admin?local=1&err="+url.QueryEscape("OIDC 状态已过期，请重新发起登录"), http.StatusSeeOther)
 		return
 	}
@@ -867,7 +883,7 @@ func (s *Server) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.store.DeleteAdminSession(r.Context(), sess.TokenHash); err != nil {
+	if err := s.store.DeleteAdminSession(r.Context(), sess.TokenHash); err != nil && !errors.Is(err, store.ErrNotFound) {
 		log.Printf("droplane admin logout delete session error: %v", err)
 		http.Redirect(w, r, "/admin?err="+url.QueryEscape("退出失败：服务端会话撤销未成功，请重试"), http.StatusSeeOther)
 		return
@@ -890,7 +906,7 @@ func (s *Server) handleAdminSecurityPage(w http.ResponseWriter, r *http.Request)
 		http.Redirect(w, r, "/admin", http.StatusSeeOther)
 		return
 	}
-	s.setAdminPageHeaders(w)
+	nonce := s.setAdminPageHeaders(w)
 	ctx := r.Context()
 	now := s.now()
 
@@ -906,9 +922,9 @@ func (s *Server) handleAdminSecurityPage(w http.ResponseWriter, r *http.Request)
 		pendingQRSVG        template.HTML
 	)
 	if !oidcOnly && hasLocalAccount && !acc.TOTPEnabled {
-		if c, err := r.Cookie(cookie2FASetup); err == nil {
+		if c, err := r.Cookie(s.adminCookieName(cookie2FASetup)); err == nil {
 			var setup pending2FASetup
-			if err := auth.OpenJSON(s.cfg.AdminToken, "admin-2fa-setup", c.Value, now, &setup); err == nil &&
+			if err := auth.OpenJSON(s.cookieKey, "admin-2fa-setup", c.Value, now, &setup); err == nil &&
 				setup.Secret != "" &&
 				setup.SessionHash == sess.TokenHash &&
 				setup.Username == acc.Username &&
@@ -925,15 +941,19 @@ func (s *Server) handleAdminSecurityPage(w http.ResponseWriter, r *http.Request)
 
 	// Read and immediately consume one-time recovery codes flash cookie.
 	var newRecoveryCodes []string
-	if c, err := r.Cookie(cookieRecoveryFlash); err == nil {
+	if c, err := r.Cookie(s.adminCookieName(cookieRecoveryFlash)); err == nil {
 		s.clearCookie(w, cookieRecoveryFlash, "/admin/security", http.SameSiteStrictMode)
 		var flash recoveryFlashPayload
-		if err := auth.OpenJSON(s.cfg.AdminToken, "admin-rc-flash", c.Value, now, &flash); err == nil {
+		if err := auth.OpenJSON(s.cookieKey, "admin-rc-flash", c.Value, now, &flash); err == nil {
 			newRecoveryCodes = flash.Codes
 		}
 	}
 
-	rawSessions, _ := s.store.ListAdminSessions(ctx, now)
+	rawSessions, err := s.store.ListAdminSessions(ctx, now)
+	if err != nil {
+		http.Error(w, "无法读取会话列表", http.StatusInternalServerError)
+		return
+	}
 	sessions := make([]adminSessionView, 0, len(rawSessions))
 	for _, item := range rawSessions {
 		short := item.TokenHash
@@ -951,6 +971,7 @@ func (s *Server) handleAdminSecurityPage(w http.ResponseWriter, r *http.Request)
 	canDisableTokenLogin := hasLocalAccount || s.oidc != nil
 
 	_ = s.tmpl.ExecuteTemplate(w, "admin_security.html", map[string]any{
+		"CSPNonce":               nonce,
 		"Session":                sess,
 		"CSRFToken":              sess.CSRFToken,
 		"Runtime":                s.buildRuntimeInfo(),
@@ -1065,7 +1086,7 @@ func (s *Server) handleAdmin2FABegin(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/admin/security?err="+url.QueryEscape("生成 TOTP 密钥失败"), http.StatusSeeOther)
 		return
 	}
-	sealed, err := auth.SealJSON(s.cfg.AdminToken, "admin-2fa-setup", pending2FASetup{
+	sealed, err := auth.SealJSON(s.cookieKey, "admin-2fa-setup", pending2FASetup{
 		Username:          acc.Username,
 		Secret:            secret,
 		SessionHash:       sess.TokenHash,
@@ -1075,12 +1096,11 @@ func (s *Server) handleAdmin2FABegin(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/admin/security?err="+url.QueryEscape("创建 2FA 绑定会话失败"), http.StatusSeeOther)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
+	s.setAdminCookie(w, &http.Cookie{
 		Name:     cookie2FASetup,
 		Value:    sealed,
 		Path:     "/admin/security",
 		HttpOnly: true,
-		Secure:   s.isHTTPS(),
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   600,
 	})
@@ -1098,13 +1118,13 @@ func (s *Server) handleAdmin2FAConfirm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := s.now()
-	c, err := r.Cookie(cookie2FASetup)
+	c, err := r.Cookie(s.adminCookieName(cookie2FASetup))
 	if err != nil {
 		http.Redirect(w, r, "/admin/security?err="+url.QueryEscape("2FA 绑定已超时，请重新开始配置"), http.StatusSeeOther)
 		return
 	}
 	var setup pending2FASetup
-	if err := auth.OpenJSON(s.cfg.AdminToken, "admin-2fa-setup", c.Value, now, &setup); err != nil {
+	if err := auth.OpenJSON(s.cookieKey, "admin-2fa-setup", c.Value, now, &setup); err != nil {
 		s.clearCookie(w, cookie2FASetup, "/admin/security", http.SameSiteStrictMode)
 		http.Redirect(w, r, "/admin/security?err="+url.QueryEscape("2FA 绑定已超时，请重新开始配置"), http.StatusSeeOther)
 		return
@@ -1293,7 +1313,10 @@ func (s *Server) handleAdminRevokeSession(w http.ResponseWriter, r *http.Request
 		http.Redirect(w, r, "/admin/security?err="+url.QueryEscape("无效的会话标识"), http.StatusSeeOther)
 		return
 	}
-	if err := s.store.DeleteAdminSession(r.Context(), targetHash); err != nil {
+	if err := s.store.DeleteAdminSession(r.Context(), targetHash); errors.Is(err, store.ErrNotFound) {
+		http.Redirect(w, r, "/admin/security?err="+url.QueryEscape("指定会话不存在或已下线"), http.StatusSeeOther)
+		return
+	} else if err != nil {
 		log.Printf("droplane revoke session error: %v", err)
 		http.Redirect(w, r, "/admin/security?err="+url.QueryEscape("下线指定会话失败，请重试"), http.StatusSeeOther)
 		return
@@ -1321,16 +1344,15 @@ func (s *Server) handleAdminRevokeOtherSessions(w http.ResponseWriter, r *http.R
 }
 
 func (s *Server) setRecoveryFlash(w http.ResponseWriter, codes []string, now time.Time) {
-	sealed, err := auth.SealJSON(s.cfg.AdminToken, "admin-rc-flash", recoveryFlashPayload{Codes: codes}, now, 90*time.Second)
+	sealed, err := auth.SealJSON(s.cookieKey, "admin-rc-flash", recoveryFlashPayload{Codes: codes}, now, 90*time.Second)
 	if err != nil {
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
+	s.setAdminCookie(w, &http.Cookie{
 		Name:     cookieRecoveryFlash,
 		Value:    sealed,
 		Path:     "/admin/security",
 		HttpOnly: true,
-		Secure:   s.isHTTPS(),
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   90,
 	})
