@@ -22,7 +22,7 @@ import (
 
 func TestCLIEndToEnd_AllModes(t *testing.T) {
 	dataDir := t.TempDir()
-	adminTok := "cli-test-admin-token-0123456789"
+	adminTok := "cli-test-admin-token-0123456789-abcdef"
 
 	var baseURL string
 	cfg := server.Config{

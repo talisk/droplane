@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/talisk/droplane/internal/auth"
 	"github.com/talisk/droplane/internal/model"
 )
 
@@ -94,7 +95,7 @@ func (c *Client) validateAuthenticatedRequest() error {
 	if strings.TrimSpace(c.Token) == "" {
 		return fmt.Errorf("missing authentication token")
 	}
-	if isPlaceholderToken(c.Token) {
+	if auth.IsSecretPlaceholder(c.Token) {
 		return fmt.Errorf("refusing placeholder authentication token")
 	}
 	return nil
@@ -164,76 +165,117 @@ func (c *Client) CreateRelease(ctx context.Context, p UploadParams) (*model.Rele
 		return c.doReleaseRequest(req)
 	}
 
-	// Stream multipart upload via io.Pipe so large files never sit in RAM.
-	pr, pw := io.Pipe()
-	mw := multipart.NewWriter(pw)
-
-	go func() {
-		writeField := func(k, v string) error {
-			if v == "" {
-				return nil
-			}
-			return mw.WriteField(k, v)
-		}
-		fields := map[string]string{
-			"app":          p.App,
-			"app_name":     p.AppName,
-			"kind":         string(p.Kind),
-			"version":      p.Version,
-			"build_number": p.BuildNumber,
-			"bundle_id":    p.BundleID,
-			"channel":      p.Channel,
-			"notes":        p.Notes,
-			"commit_sha":   p.CommitSHA,
-			"branch":       p.Branch,
-			"ttl":          p.TTL,
-			"external_url": p.ExternalURL,
-			"tf_status":    p.TFStatus,
-		}
-		if p.SPAFallback != nil && !*p.SPAFallback {
-			fields["spa_fallback"] = "false"
-		}
-		if p.Resign {
-			fields["resign"] = "true"
-		}
-		if p.Silent {
-			fields["silent"] = "true"
-		}
-		for k, v := range fields {
-			if err := writeField(k, v); err != nil {
-				_ = pw.CloseWithError(err)
-				return
+	// Buffer only the multipart framing. A bounded reader streams the file
+	// between its header and the closing boundary, so the server can reserve
+	// the upload size before it starts reading the body.
+	var frame bytes.Buffer
+	mw := multipart.NewWriter(&frame)
+	fields := map[string]string{
+		"app":          p.App,
+		"app_name":     p.AppName,
+		"kind":         string(p.Kind),
+		"version":      p.Version,
+		"build_number": p.BuildNumber,
+		"bundle_id":    p.BundleID,
+		"channel":      p.Channel,
+		"notes":        p.Notes,
+		"commit_sha":   p.CommitSHA,
+		"branch":       p.Branch,
+		"ttl":          p.TTL,
+		"external_url": p.ExternalURL,
+		"tf_status":    p.TFStatus,
+	}
+	if p.SPAFallback != nil && !*p.SPAFallback {
+		fields["spa_fallback"] = "false"
+	}
+	if p.Resign {
+		fields["resign"] = "true"
+	}
+	if p.Silent {
+		fields["silent"] = "true"
+	}
+	for k, v := range fields {
+		if v != "" {
+			if err := mw.WriteField(k, v); err != nil {
+				return nil, err
 			}
 		}
-		if p.FilePath != "" {
-			f, err := os.Open(p.FilePath)
-			if err != nil {
-				_ = pw.CloseWithError(err)
-				return
-			}
-			part, err := mw.CreateFormFile("file", filepath.Base(p.FilePath))
-			if err != nil {
-				_ = f.Close()
-				_ = pw.CloseWithError(err)
-				return
-			}
-			_, copyErr := io.Copy(part, f)
-			_ = f.Close()
-			if copyErr != nil {
-				_ = pw.CloseWithError(copyErr)
-				return
-			}
-		}
-		_ = pw.CloseWithError(mw.Close())
-	}()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/api/v1/releases", pr)
+	}
+	if err := checkArtifactFile(p.FilePath); err != nil {
+		return nil, err
+	}
+	f, err := os.Open(p.FilePath)
 	if err != nil {
 		return nil, err
 	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("artifact %q must be a regular file", p.FilePath)
+	}
+	if _, err := mw.CreateFormFile("file", filepath.Base(p.FilePath)); err != nil {
+		return nil, err
+	}
+	headerLen := frame.Len()
+	if err := mw.Close(); err != nil {
+		return nil, err
+	}
+	body := io.MultiReader(
+		bytes.NewReader(frame.Bytes()[:headerLen]),
+		io.LimitReader(f, fi.Size()),
+		bytes.NewReader(frame.Bytes()[headerLen:]),
+	)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/api/v1/releases", body)
+	if err != nil {
+		return nil, err
+	}
+	req.ContentLength = int64(frame.Len()) + fi.Size()
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	req.Header.Set("Authorization", "Bearer "+c.Token)
 	return c.doReleaseRequest(req)
+}
+
+// Check before opening so a path such as a FIFO cannot block an upload.
+func checkArtifactFile(path string) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() || fi.Size() == 0 {
+		return fmt.Errorf("artifact %q must be a non-empty regular file", path)
+	}
+	if strings.ContainsAny(filepath.Base(path), "\r\n") {
+		return fmt.Errorf("artifact file name must not contain newlines")
+	}
+	return nil
+}
+
+// Keep the response code separate from the message. A group rejection can
+// include a child token in its error text, which bundle diagnostics must omit.
+type publishHTTPError struct {
+	status  int
+	direct  bool
+	message string
+}
+
+func (e *publishHTTPError) Error() string { return e.message }
+
+func publishError(action string, resp *http.Response, body []byte) error {
+	var apiErr struct {
+		Error string `json:"error"`
+	}
+	_ = json.Unmarshal(body, &apiErr)
+	if apiErr.Error == "" {
+		apiErr.Error = strings.TrimSpace(string(body))
+	}
+	return &publishHTTPError{
+		status:  resp.StatusCode,
+		direct:  resp.Request != nil && resp.Request.Response == nil,
+		message: fmt.Sprintf("%s HTTP %d: %s", action, resp.StatusCode, apiErr.Error),
+	}
 }
 
 func (c *Client) doReleaseRequest(req *http.Request) (*model.ReleaseResponse, error) {
@@ -242,16 +284,12 @@ func (c *Client) doReleaseRequest(req *http.Request) (*model.ReleaseResponse, er
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		var apiErr struct {
-			Error string `json:"error"`
-		}
-		_ = json.Unmarshal(body, &apiErr)
-		if apiErr.Error != "" {
-			return nil, fmt.Errorf("server returned HTTP %d: %s", resp.StatusCode, apiErr.Error)
-		}
-		return nil, fmt.Errorf("server returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, publishError("server returned", resp, body)
 	}
 	var out model.ReleaseResponse
 	if err := json.Unmarshal(body, &out); err != nil {
@@ -425,22 +463,30 @@ func (c *Client) checkPublishPolicy(ctx context.Context, trollStore, remoteSign 
 	if !trollStore && !remoteSign {
 		return nil
 	}
+	_, err := c.publishPolicy(ctx, trollStore, remoteSign)
+	return err
+}
+
+func (c *Client) publishPolicy(ctx context.Context, trollStore, remoteSign bool) (*WhoAmIResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	who, status, err := c.AuthWhoAmI(ctx)
 	if status == http.StatusNotFound {
-		return nil // pre-whoami server
+		return nil, nil // pre-whoami server, never assume admin rights
 	}
 	if err != nil {
-		return fmt.Errorf("check publishing policy: %w", err)
+		if status != 0 && status != http.StatusOK {
+			return nil, fmt.Errorf("check publishing policy: HTTP %d", status)
+		}
+		return nil, fmt.Errorf("check publishing policy: %w", err)
 	}
 	if trollStore && who.AllowTrollStore != nil && !*who.AllowTrollStore {
-		return fmt.Errorf("ios-trollstore publishing is disabled on this server")
+		return nil, fmt.Errorf("ios-trollstore publishing is disabled on this server")
 	}
 	if remoteSign && !who.CanResign {
-		return fmt.Errorf("token is not authorized for server-side resigning")
+		return nil, fmt.Errorf("token is not authorized for server-side resigning")
 	}
-	return nil
+	return who, nil
 }
 
 // Stats queries GET /api/v1/stats.
@@ -489,16 +535,12 @@ func (c *Client) CreateGroup(ctx context.Context, p CreateGroupParams) (*model.R
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		var apiErr struct {
-			Error string `json:"error"`
-		}
-		_ = json.Unmarshal(body, &apiErr)
-		if apiErr.Error != "" {
-			return nil, fmt.Errorf("create group HTTP %d: %s", resp.StatusCode, apiErr.Error)
-		}
-		return nil, fmt.Errorf("create group HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, publishError("create group", resp, body)
 	}
 	var out model.ReleaseGroupResponse
 	if err := json.Unmarshal(body, &out); err != nil {

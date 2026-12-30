@@ -111,16 +111,6 @@ func ValidateClientServerURL(rawURL string) error {
 	}
 }
 
-func isPlaceholderToken(tok string) bool {
-	lower := strings.ToLower(strings.TrimSpace(tok))
-	for _, pat := range []string{"replace-with", "replace_with", "changeme", "your-token", "your_token", "<token>", "placeholder"} {
-		if strings.Contains(lower, pat) {
-			return true
-		}
-	}
-	return false
-}
-
 // ResolveServerAndToken validates server transport security and prevents silently sending
 // a configured token to a different server origin when --server or DROPLANE_SERVER changes.
 func ResolveServerAndToken(gcfg GlobalConfig, serverFlag, tokenFlag string) (string, string, error) {
@@ -140,7 +130,7 @@ func ResolveServerAndToken(gcfg GlobalConfig, serverFlag, tokenFlag string) (str
 	}
 
 	if tok := strings.TrimSpace(tokenFlag); tok != "" {
-		if isPlaceholderToken(tok) {
+		if auth.IsSecretPlaceholder(tok) {
 			return "", "", fmt.Errorf("refusing placeholder token; provide a real Droplane token")
 		}
 		return serverURL, tok, nil
@@ -150,7 +140,7 @@ func ResolveServerAndToken(gcfg GlobalConfig, serverFlag, tokenFlag string) (str
 	if tok == "" {
 		return "", "", fmt.Errorf("--token (or matching DROPLANE_TOKEN / ~/.config/droplane/config.toml) is required")
 	}
-	if isPlaceholderToken(tok) {
+	if auth.IsSecretPlaceholder(tok) {
 		return "", "", fmt.Errorf("configured token appears to be a placeholder; replace it with a real Droplane token")
 	}
 	if gcfg.TokenOrigin == "" {
