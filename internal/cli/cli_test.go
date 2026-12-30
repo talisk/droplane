@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -537,5 +538,137 @@ func TestCLI_UnboundImplicitToken_AtomicQRPermissions_AndPartialRevokeExitCode(t
 	code = Run([]string{"group", "revoke", "--revoke-releases", "--server", mockSrv.URL, "--token", "admin-token-0123456789", "grpmeta"}, &stdout, &stderr)
 	if code != 3 || !strings.Contains(stderr.String(), "db space metadata pending gc cleanup") || strings.Contains(stderr.String(), "pending disk cleanup") {
 		t.Fatalf("expected exit 3 + db metadata warning (not disk cleanup), got %d (stdout=%s stderr=%s)", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestCLI_SubcommandHelp_StatsFlag_DoctorAuthAndCustomCA(t *testing.T) {
+	// 1. Subcommand --help works cleanly for publish & group (exit 0, includes bundle & revoke).
+	var stdout, stderr bytes.Buffer
+	if code := Run([]string{"publish", "--help"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "bundle") {
+		t.Fatalf("publish --help failed: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"group", "--help"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "revoke") {
+		t.Fatalf("group --help failed: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	// 2. Stand up an HTTPS server with a self-signed TLS cert to verify custom ca_file + doctor diagnostics.
+	adminTok := "cli-doctor-admin-token-0123456789"
+	uploadTok := "cli-doctor-upload-token-0123456789"
+	srv, err := server.New(server.Config{
+		ListenAddr:      "127.0.0.1:0",
+		BaseURL:         "https://127.0.0.1",
+		DataDir:         t.TempDir(),
+		AdminToken:      adminTok,
+		UploadTokens:    []string{"my-app:" + uploadTok},
+		DefaultTTL:      24 * time.Hour,
+		MaxUploadBytes:  10 << 20,
+		MaxStorageBytes: 50 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewTLSServer(srv)
+	defer ts.Close()
+
+	caPath := filepath.Join(t.TempDir(), "test-ca.crt")
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ts.Certificate().Raw})
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	isoHome := t.TempDir()
+	t.Setenv("HOME", isoHome)
+	t.Setenv("DROPLANE_SERVER", "")
+	t.Setenv("DROPLANE_TOKEN", "")
+	t.Setenv("DROPLANE_CA_FILE", "")
+
+	// Blank config warns about unconfigured server.
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"doctor"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "server not configured yet") {
+		t.Fatalf("doctor blank config: code=%d stdout=%s", code, stdout.String())
+	}
+
+	// Untrusted self-signed cert MUST exit 1 and print ca_file hint.
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"doctor", "--server", ts.URL, "--token", uploadTok}, &stdout, &stderr); code != 1 || !strings.Contains(stdout.String(), "ca_file") {
+		t.Fatalf("doctor untrusted TLS: expected exit 1 + ca_file hint, got code=%d stdout=%s", code, stdout.String())
+	}
+
+	// Valid scoped upload token with --ca-file MUST exit 0 and show role=upload, apps=my-app.
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"doctor", "--server", ts.URL, "--token", uploadTok, "--ca-file", caPath}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "role=upload, apps=my-app") {
+		t.Fatalf("doctor upload token: code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+
+	// Bogus token with --ca-file MUST fail with exit 1!
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"doctor", "--server", ts.URL, "--token", "totally-wrong-token-123456", "--ca-file", caPath}, &stdout, &stderr); code != 1 || !strings.Contains(stdout.String(), "token rejected by server") {
+		t.Fatalf("doctor bogus token: expected exit 1 + rejected, got code=%d stdout=%s", code, stdout.String())
+	}
+
+	// `droplane stats --json` works cleanly with DROPLANE_CA_FILE.
+	t.Setenv("DROPLANE_CA_FILE", caPath)
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"stats", "--json", "--server", ts.URL, "--token", adminTok}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), `"stats"`) {
+		t.Fatalf("stats --json failed: code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestTrollStorePolicyBeforePublish(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("DROPLANE_CA_FILE", "")
+	t.Setenv("DROPLANE_TOKEN", "policy-test-token-0123456789")
+	for _, tc := range []struct {
+		name      string
+		status    int
+		body      string
+		wantError string
+	}{
+		{"disabled", 200, `{"authenticated":true,"role":"upload","allow_trollstore":false}`, "disabled"},
+		{"legacy", 404, "", ""},
+		{"unspecified", 200, `{"authenticated":true,"role":"upload"}`, ""},
+		{"invalid", 200, `{}`, "invalid whoami"},
+		{"rejected", 401, "", "HTTP 401"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" || r.URL.Path != "/api/v1/auth/whoami" {
+					t.Errorf("unexpected request before policy check: %s %s", r.Method, r.URL.Path)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer s.Close()
+			t.Setenv("DROPLANE_SERVER", s.URL)
+			client := NewClient(s.URL, os.Getenv("DROPLANE_TOKEN"))
+			err := client.checkPublishPolicy(t.Context(), true, false)
+			if (err == nil) != (tc.wantError == "") || (err != nil && !strings.Contains(err.Error(), tc.wantError)) {
+				t.Fatalf("unexpected preflight result: %v", err)
+			}
+			if tc.name != "disabled" {
+				return
+			}
+			if err := client.checkPublishPolicy(t.Context(), false, true); err == nil || !strings.Contains(err.Error(), "resigning") {
+				t.Fatalf("expected early signing refusal for upload token, got %v", err)
+			}
+			for _, args := range [][]string{
+				{"publish", "ios", "missing.tipa", "--mode", "trollstore", "--app", "demo"},
+				{"publish", "bundle", "--ios-testflight-url", "https://testflight.apple.com/join/ABcd1234", "--skip-asc-upload", "--ios-trollstore", "missing.tipa", "--app", "demo"},
+			} {
+				var out, stderr bytes.Buffer
+				if code := Run(args, &out, &stderr); code != 1 || !strings.Contains(stderr.String(), "disabled") {
+					t.Fatalf("expected early rejection for %v, code=%d stderr=%s", args, code, stderr.String())
+				}
+			}
+		})
 	}
 }

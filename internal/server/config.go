@@ -25,6 +25,8 @@ type Config struct {
 	AdminToken             string   // required: full API + fallback Admin UI access
 	UploadTokens           []string // optional: upload tokens (supports "app1+app2:secret" scoping or unscoped "secret")
 	SignTokens             []string // optional: dedicated tokens authorized for server-side zsign re-signing
+	RequireSignToken       bool     // deny server-side re-signing with the general admin API token
+	AllowTrollStore        *bool    // nil preserves support for new TrollStore releases and groups
 	DataEncryptionKey      string   // optional: independent key for encrypting TOTP seeds at rest (defaults to AdminToken)
 	AdminUsername          string   // optional: bootstrap standalone admin username
 	AdminPassword          string   // optional: bootstrap plaintext password (hashed on first start)
@@ -93,6 +95,8 @@ func DefaultConfig() Config {
 		AdminToken:           strings.TrimSpace(os.Getenv("DROPLANE_ADMIN_TOKEN")),
 		UploadTokens:         splitCSV(os.Getenv("DROPLANE_UPLOAD_TOKENS")),
 		SignTokens:           splitCSV(os.Getenv("DROPLANE_SIGN_TOKENS")),
+		RequireSignToken:     reqBool("DROPLANE_ZSIGN_REQUIRE_SIGN_TOKEN", false),
+		AllowTrollStore:      optBool("DROPLANE_ALLOW_TROLLSTORE"),
 		DataEncryptionKey:    strings.TrimSpace(os.Getenv("DROPLANE_DATA_ENCRYPTION_KEY")),
 		AdminUsername:        strings.TrimSpace(os.Getenv("DROPLANE_ADMIN_USERNAME")),
 		AdminPassword:        os.Getenv("DROPLANE_ADMIN_PASSWORD"),
@@ -143,6 +147,10 @@ func DefaultConfig() Config {
 		envParseErrors: envErrs,
 	}
 	return cfg
+}
+
+func (c Config) trollStoreAllowed() bool {
+	return c.AllowTrollStore == nil || *c.AllowTrollStore
 }
 
 // Validate checks required server configuration before startup.
@@ -206,6 +214,9 @@ func (c Config) Validate() error {
 			baseHost := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
 			if baseHost != "" && (baseHost == pd || strings.HasSuffix(baseHost, "."+pd)) {
 				return fmt.Errorf("DROPLANE_PREVIEW_DOMAIN (%q) must not overlap DROPLANE_BASE_URL host (%q)", pd, baseHost)
+			}
+			if isExampleDomain(pd) && baseHost != "" && !isExampleDomain(baseHost) {
+				return fmt.Errorf("DROPLANE_PREVIEW_DOMAIN (%q) appears to be a template placeholder; leave it empty for single-domain mode or set your real wildcard domain", pd)
 			}
 		}
 	}
@@ -377,6 +388,11 @@ func normalizePreviewDomain(raw string) string {
 	s = strings.TrimPrefix(s, "*.")
 	s = strings.TrimSuffix(s, ".")
 	return s
+}
+
+func isExampleDomain(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	return h == "example.com" || strings.HasSuffix(h, ".example.com")
 }
 
 func envOr(key, fallback string) string {

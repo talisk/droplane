@@ -34,12 +34,19 @@ func shellSingleQuote(s string) string {
 func (s *Server) buildSkillBindCommand() string {
 	baseURL := strings.TrimRight(strings.TrimSpace(s.cfg.BaseURL), "/")
 	ttl := formatCLIDuration(s.cfg.DefaultTTL)
-	return fmt.Sprintf(`mkdir -p ~/.config/droplane && chmod 700 ~/.config/droplane
-# zsh: read -rs "T?Droplane Token: " ; bash: read -rsp "Droplane Token: " T
-read -rs "T?Droplane Token (上传令牌或管理员令牌): " && echo
-umask 077 && printf 'server = "%%s"\ntoken = "%%s"\ndefault_ttl = "%%s"\n' %s "$T" %s > ~/.config/droplane/config.toml
-chmod 600 ~/.config/droplane/config.toml && unset T && echo "已绑定到 %s"`,
-		shellSingleQuote(baseURL), shellSingleQuote(ttl), baseURL)
+	return fmt.Sprintf(`mkdir -p ~/.config/droplane && chmod 700 ~/.config/droplane && \
+(trap 'stty echo 2>/dev/null || true' EXIT INT TERM
+  printf 'Droplane Token (上传令牌或管理员令牌): '
+  stty -echo 2>/dev/null || true
+  IFS= read -r T
+  printf '\n'
+  if [ -z "$T" ]; then echo '未输入 Token，已取消。' >&2; exit 1; fi
+  umask 077
+  printf 'server = "%%s"\ntoken = "%%s"\ndefault_ttl = "%%s"\n' %s "$T" %s > ~/.config/droplane/config.toml
+  chmod 600 ~/.config/droplane/config.toml
+  echo %s
+)`,
+		shellSingleQuote(baseURL), shellSingleQuote(ttl), shellSingleQuote("已绑定到 "+baseURL))
 }
 
 func buildSkillInstallBundleCommand() string {

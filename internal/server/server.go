@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -95,6 +96,7 @@ type Server struct {
 	reservedBytes     int64
 	activeTempEntries map[string]struct{} // active "tmp/<name>" and "staging/<name>" entries covered by reservedBytes
 	gcMu              sync.Mutex
+	tokenLoginMu      sync.Mutex // serialize token session issuance with web policy changes
 	retentionMu       sync.Mutex
 	inflightMu        sync.RWMutex
 	inflight          map[string]struct{}
@@ -291,6 +293,12 @@ func New(cfg Config) (*Server, error) {
 			releaseDataDirLock(dataLock)
 			return nil, fmt.Errorf("purge non-oidc sessions on startup: %w", err)
 		}
+	} else {
+		allowed, _ := s.isTokenLoginAllowed(context.Background())
+		if err := st.PurgeStaleTokenSessions(context.Background(), allowed, s.tokenLoginPolicyHash()); err != nil {
+			_ = s.Close()
+			return nil, fmt.Errorf("apply token login policy on startup: %w", err)
+		}
 	}
 	// Never retain bootstrap plaintext password in memory after hashing into SQLite.
 	s.cfg.AdminPassword = ""
@@ -392,6 +400,52 @@ func (s *Server) Close() error {
 	releaseDataDirLock(s.dataLock)
 	s.dataLock = nil
 	return err
+}
+
+// StartupWarnings returns non-fatal operational advisories to log when starting `droplane serve`.
+func (s *Server) StartupWarnings() []string {
+	var warnings []string
+	if allowed, _ := s.isTokenLoginAllowed(context.Background()); allowed {
+		warnings = append(warnings, "admin token web login is enabled and does not require TOTP; after verifying another login method, disable it in /admin/security or set DROPLANE_ADMIN_ALLOW_TOKEN_LOGIN=false")
+	}
+	z := s.cfg.ZSign
+	if z.P12Path != "" || z.ProvisionPath != "" || z.CertPath != "" || z.P12Password != "" || len(s.cfg.SignTokens) > 0 {
+		if _, err := z.CheckSigningMaterial(s.now()); err != nil {
+			warnings = append(warnings, "server-side signing unavailable: "+err.Error())
+		}
+		if z.Enabled() {
+			if !s.cfg.RequireSignToken {
+				warnings = append(warnings, "admin API token can request server-side signing; set DROPLANE_ZSIGN_REQUIRE_SIGN_TOKEN=true to require a dedicated token")
+			} else if len(s.cfg.SignTokens) == 0 {
+				warnings = append(warnings, "server-side signing requires a dedicated token but DROPLANE_SIGN_TOKENS is empty")
+			}
+			if len(z.AllowedAppBundles) == 0 {
+				warnings = append(warnings, "server-side signing has no app-to-bundle bindings; set DROPLANE_ZSIGN_APP_BUNDLES to restrict each app")
+			}
+			if len(z.AllowedTeamIDs) == 0 {
+				warnings = append(warnings, "server-side signing trusts the profile's team; pin DROPLANE_ZSIGN_ALLOWED_TEAM_IDS")
+			}
+			for _, p := range s.principals {
+				if p.CanResign && len(p.AllowedApps) == 0 {
+					warnings = append(warnings, "DROPLANE_SIGN_TOKENS contains unscoped credentials; use app:secret entries")
+					break
+				}
+			}
+		}
+	}
+	if parsed, err := url.Parse(s.cfg.BaseURL); err == nil {
+		baseHost := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+		if isExampleDomain(baseHost) {
+			warnings = append(warnings, fmt.Sprintf("DROPLANE_BASE_URL (%q) appears to use an example placeholder domain", s.cfg.BaseURL))
+		}
+	}
+	if s.cfg.MaxStorageBytes > 0 {
+		if totalBytes, err := volumeTotalBytes(s.cfg.DataDir); err == nil && totalBytes > 0 && s.cfg.MaxStorageBytes > totalBytes {
+			warnings = append(warnings, fmt.Sprintf("DROPLANE_MAX_STORAGE_GB (%s) exceeds total volume capacity of %s (%s); uploads will still honor DROPLANE_MIN_FREE_DISK_MB (%s), consider lowering DROPLANE_MAX_STORAGE_GB",
+				formatBytes(s.cfg.MaxStorageBytes), s.cfg.DataDir, formatBytes(totalBytes), formatBytes(s.cfg.MinFreeDiskBytes)))
+		}
+	}
+	return warnings
 }
 
 // StartGC launches the periodic garbage collector for expired/revoked artifacts.
@@ -851,6 +905,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("HEAD /w/{token}/{rest...}", s.handleWebPath)
 
 	// Authenticated REST API v1.
+	s.mux.HandleFunc("GET /api/v1/auth/whoami", s.handleAPIWhoAmI)
 	s.mux.HandleFunc("POST /api/v1/releases", s.handleAPICreateRelease)
 	s.mux.HandleFunc("GET /api/v1/releases", s.handleAPIListReleases)
 	s.mux.HandleFunc("GET /api/v1/releases/{token}", s.handleAPIGetRelease)
@@ -982,7 +1037,7 @@ func (s *Server) authenticateAPI(r *http.Request) (*tokenPrincipal, bool) {
 		return &tokenPrincipal{
 			TokenID:   "admin",
 			Role:      "admin",
-			CanResign: true,
+			CanResign: !s.cfg.RequireSignToken,
 		}, true
 	}
 	for i := range s.principals {

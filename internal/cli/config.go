@@ -19,6 +19,7 @@ type GlobalConfig struct {
 	Token       string    `toml:"token"`
 	TokenOrigin string    `toml:"-"` // canonical origin to which Token is bound
 	DefaultTTL  string    `toml:"default_ttl"`
+	CAFile      string    `toml:"ca_file"`
 	IOS         IOSConfig `toml:"ios"`
 }
 
@@ -213,6 +214,9 @@ func LoadGlobalConfig(path string) (GlobalConfig, error) {
 	if v := strings.TrimSpace(os.Getenv("DROPLANE_DEFAULT_TTL")); v != "" {
 		cfg.DefaultTTL = v
 	}
+	if v := strings.TrimSpace(os.Getenv("DROPLANE_CA_FILE")); v != "" {
+		cfg.CAFile = v
+	}
 	if v := strings.TrimSpace(os.Getenv("DROPLANE_IOS_TEAM_ID")); v != "" {
 		cfg.IOS.TeamID = v
 	}
@@ -232,6 +236,7 @@ func LoadGlobalConfig(path string) (GlobalConfig, error) {
 		cfg.IOS.ASCKeyPath = v
 	}
 	cfg.Server = strings.TrimRight(strings.TrimSpace(cfg.Server), "/")
+	cfg.CAFile = expandHome(strings.TrimSpace(cfg.CAFile))
 	cfg.IOS.AdHocProfile = expandHome(cfg.IOS.AdHocProfile)
 	cfg.IOS.ASCKeyPath = expandHome(cfg.IOS.ASCKeyPath)
 	return cfg, nil
@@ -270,6 +275,8 @@ func WriteGlobalTemplate(path string, force bool) error {
 server = "" # e.g. https://drop.example.com (HTTPS required for remote servers)
 token = ""  # paste your upload-only or admin Bearer token here
 default_ttl = "7d"
+# Optional PEM root CA certificate for internal/self-signed HTTPS servers (or set DROPLANE_CA_FILE / SSL_CERT_FILE):
+# ca_file = ""
 
 [ios]
 # Apple Developer Team ID (10 characters)

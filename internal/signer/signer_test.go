@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/pem"
 	"errors"
@@ -28,6 +29,29 @@ func TestZSignConfigValidation(t *testing.T) {
 	}
 	if err := ResignWithZSign(context.Background(), empty, "in.ipa", "out.ipa"); err == nil {
 		t.Fatal("expected error when zsign config is empty")
+	}
+	if _, err := (ZSignConfig{P12Path: "missing-profile"}).CheckSigningMaterial(time.Now()); err == nil {
+		t.Fatal("partial signing configuration must fail")
+	}
+}
+
+func TestSigningCertificatePolicy(t *testing.T) {
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	leaf := &x509.Certificate{NotBefore: now, NotAfter: now.Add(time.Hour), Raw: []byte("fixture")}
+	profile := SigningProfile{developerCertificates: [][]byte{leaf.Raw}}
+	for _, at := range []time.Time{leaf.NotBefore, leaf.NotAfter} {
+		if err := profile.validateSigningCertificate(leaf, at); err != nil {
+			t.Errorf("valid leaf rejected at %s: %v", at, err)
+		}
+	}
+	for _, at := range []time.Time{leaf.NotBefore.Add(-time.Second), leaf.NotAfter.Add(time.Second)} {
+		if err := profile.validateSigningCertificate(leaf, at); err == nil {
+			t.Errorf("leaf accepted outside its validity period at %s", at)
+		}
+	}
+	profile.developerCertificates = [][]byte{[]byte("different-leaf")}
+	if err := profile.validateSigningCertificate(leaf, now); err == nil {
+		t.Error("leaf outside profile's certificate list accepted")
 	}
 }
 

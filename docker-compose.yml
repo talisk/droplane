@@ -10,7 +10,11 @@
 
 services:
   droplane:
-    build: .
+    build:
+      context: .
+      args:
+        VERSION: "${DROPLANE_BUILD_VERSION:-0.1.0-dev}"
+        COMMIT: "${DROPLANE_BUILD_COMMIT:-docker}"
     container_name: droplane
     restart: unless-stopped
     environment:
@@ -29,6 +33,7 @@ services:
       DROPLANE_ADMIN_TOKEN: "${DROPLANE_ADMIN_TOKEN:?set DROPLANE_ADMIN_TOKEN in .env}"
       DROPLANE_UPLOAD_TOKENS: "${DROPLANE_UPLOAD_TOKENS:-}"
       DROPLANE_SIGN_TOKENS: "${DROPLANE_SIGN_TOKENS:-}"
+      DROPLANE_ALLOW_TROLLSTORE: "${DROPLANE_ALLOW_TROLLSTORE:-true}"
       DROPLANE_DATA_ENCRYPTION_KEY: "${DROPLANE_DATA_ENCRYPTION_KEY:-}"
 
       # Standalone Admin Console Account & Session Policy (optional; can also be managed in /admin/security)
@@ -70,6 +75,7 @@ services:
       DROPLANE_APK_ALLOWED_SIGNER_SHA256: "${DROPLANE_APK_ALLOWED_SIGNER_SHA256:-}"
       DROPLANE_APK_REQUIRE_VERIFIED_SIGNATURE: "${DROPLANE_APK_REQUIRE_VERIFIED_SIGNATURE:-false}"
       DROPLANE_ZSIGN_BIN: "${DROPLANE_ZSIGN_BIN:-}"
+      DROPLANE_ZSIGN_REQUIRE_SIGN_TOKEN: "${DROPLANE_ZSIGN_REQUIRE_SIGN_TOKEN:-false}"
       DROPLANE_ZSIGN_P12: "${DROPLANE_ZSIGN_P12:-}"
       DROPLANE_ZSIGN_CERT: "${DROPLANE_ZSIGN_CERT:-}"
       DROPLANE_ZSIGN_P12_PASSWORD: "${DROPLANE_ZSIGN_P12_PASSWORD:-}"

@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,12 +28,46 @@ type Client struct {
 
 // NewClient constructs a Droplane API client that blocks cross-origin and protocol-downgrade redirects.
 func NewClient(baseURL, token string) *Client {
+	c, _ := NewClientWithCA(baseURL, token, "")
+	return c
+}
+
+// NewClientWithCA constructs a Droplane API client with optional additional PEM root CA certificates
+// for private/internal HTTPS deployments (in addition to system roots and SSL_CERT_FILE).
+func NewClientWithCA(baseURL, token, caFile string) (*Client, error) {
 	cleanBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	var transport http.RoundTripper
+	if p := strings.TrimSpace(caFile); p != "" {
+		pemBytes, err := os.ReadFile(p)
+		if err != nil {
+			return nil, fmt.Errorf("read ca_file %q: %w", p, err)
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, fmt.Errorf("ca_file %q contains no valid PEM certificates", p)
+		}
+		baseTransport, ok := http.DefaultTransport.(*http.Transport)
+		var cloned *http.Transport
+		if ok && baseTransport != nil {
+			cloned = baseTransport.Clone()
+		} else {
+			cloned = &http.Transport{}
+		}
+		if cloned.TLSClientConfig == nil {
+			cloned.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+		cloned.TLSClientConfig.RootCAs = pool
+		transport = cloned
+	}
 	return &Client{
 		BaseURL: cleanBase,
 		Token:   token,
 		HTTP: &http.Client{
-			Timeout: 15 * time.Minute, // allow large IPA/APK uploads over WAN
+			Timeout:   15 * time.Minute, // allow large IPA/APK uploads over WAN
+			Transport: transport,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= 5 {
 					return fmt.Errorf("too many redirects")
@@ -48,7 +84,7 @@ func NewClient(baseURL, token string) *Client {
 				return nil
 			},
 		},
-	}
+	}, nil
 }
 
 func (c *Client) validateAuthenticatedRequest() error {
@@ -215,7 +251,7 @@ func (c *Client) doReleaseRequest(req *http.Request) (*model.ReleaseResponse, er
 		if apiErr.Error != "" {
 			return nil, fmt.Errorf("server returned HTTP %d: %s", resp.StatusCode, apiErr.Error)
 		}
-		return nil, fmt.Errorf("server returned HTTP %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("server returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var out model.ReleaseResponse
 	if err := json.Unmarshal(body, &out); err != nil {
@@ -258,7 +294,7 @@ func (c *Client) ListReleases(ctx context.Context, app, kind string, includeClos
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("list releases HTTP %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("list releases HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var payload struct {
 		Releases []model.ReleaseResponse `json:"releases"`
@@ -310,7 +346,7 @@ func (c *Client) RevokeRelease(ctx context.Context, token string) (*RevokeReleas
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("revoke HTTP %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("revoke HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var out RevokeReleaseResult
 	if err := json.Unmarshal(body, &out); err != nil {
@@ -339,6 +375,74 @@ func (c *Client) Health(ctx context.Context) error {
 	return nil
 }
 
+// WhoAmIResult summarizes the authenticated token's role and scope from GET /api/v1/auth/whoami.
+type WhoAmIResult struct {
+	Authenticated   bool     `json:"authenticated"`
+	Role            string   `json:"role"`
+	CanResign       bool     `json:"can_resign"`
+	AllowTrollStore *bool    `json:"allow_trollstore,omitempty"` // absent on older servers
+	AllowedApps     []string `json:"allowed_apps,omitempty"`
+}
+
+// AuthWhoAmI verifies any configured API token (admin, upload, or sign) against GET /api/v1/auth/whoami.
+func (c *Client) AuthWhoAmI(ctx context.Context) (*WhoAmIResult, int, error) {
+	if err := c.validateAuthenticatedRequest(); err != nil {
+		return nil, 0, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/api/v1/auth/whoami", nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode != http.StatusOK {
+		var apiErr struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(body, &apiErr)
+		if apiErr.Error != "" {
+			return nil, resp.StatusCode, fmt.Errorf("HTTP %d: %s", resp.StatusCode, apiErr.Error)
+		}
+		return nil, resp.StatusCode, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var out WhoAmIResult
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, resp.StatusCode, fmt.Errorf("decode whoami response: %w", err)
+	}
+	if !out.Authenticated || out.Role == "" {
+		return nil, resp.StatusCode, fmt.Errorf("invalid whoami response")
+	}
+	return &out, resp.StatusCode, nil
+}
+
+// Check before any local signing or uploads, including the earlier members of a bundle.
+func (c *Client) checkPublishPolicy(ctx context.Context, trollStore, remoteSign bool) error {
+	if !trollStore && !remoteSign {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	who, status, err := c.AuthWhoAmI(ctx)
+	if status == http.StatusNotFound {
+		return nil // pre-whoami server
+	}
+	if err != nil {
+		return fmt.Errorf("check publishing policy: %w", err)
+	}
+	if trollStore && who.AllowTrollStore != nil && !*who.AllowTrollStore {
+		return fmt.Errorf("ios-trollstore publishing is disabled on this server")
+	}
+	if remoteSign && !who.CanResign {
+		return fmt.Errorf("token is not authorized for server-side resigning")
+	}
+	return nil
+}
+
 // Stats queries GET /api/v1/stats.
 func (c *Client) Stats(ctx context.Context) (map[string]any, error) {
 	if err := c.validateAuthenticatedRequest(); err != nil {
@@ -356,7 +460,7 @@ func (c *Client) Stats(ctx context.Context) (map[string]any, error) {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("stats HTTP %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("stats HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var out map[string]any
 	if err := json.Unmarshal(body, &out); err != nil {
@@ -394,7 +498,7 @@ func (c *Client) CreateGroup(ctx context.Context, p CreateGroupParams) (*model.R
 		if apiErr.Error != "" {
 			return nil, fmt.Errorf("create group HTTP %d: %s", resp.StatusCode, apiErr.Error)
 		}
-		return nil, fmt.Errorf("create group HTTP %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("create group HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var out model.ReleaseGroupResponse
 	if err := json.Unmarshal(body, &out); err != nil {
@@ -424,7 +528,7 @@ func (c *Client) RevokeGroup(ctx context.Context, token string, revokeReleases b
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("revoke group HTTP %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("revoke group HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var out RevokeGroupResult
 	if err := json.Unmarshal(body, &out); err != nil {

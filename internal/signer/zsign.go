@@ -3,6 +3,8 @@ package signer
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -84,31 +86,109 @@ func (c ZSignConfig) AllowsAppBundle(appSlug, bundleID string) bool {
 	return matchesBundlePatternList(bundleID, patterns)
 }
 
-// ValidateBundleIDAgainstProfile ensures bundleID matches the application-identifier entitlement
-// embedded in provPath (supporting Apple wildcard identifiers such as TEAMID.com.example.*),
-// verifies the Team ID prefix matches the profile's declared TeamIdentifier/ApplicationIdentifierPrefix,
-// and checks allowedTeamIDs when provided.
-func ValidateBundleIDAgainstProfile(provPath, bundleID string, allowedTeamIDs ...string) error {
-	bundleID = strings.TrimSpace(bundleID)
-	if bundleID == "" {
-		return fmt.Errorf("ipa is missing CFBundleIdentifier")
+// SigningProfile binds the policy check and expected output digest to one
+// read of the operator-supplied provisioning profile.
+type SigningProfile struct {
+	SHA256                string
+	ExpiresAt             time.Time
+	bundlePattern         string
+	appIDPrefix           string
+	teamIdentifiers       []string
+	teamEntitlement       string
+	developerCertificates [][]byte
+}
+
+func (p *SigningProfile) AllowsBundleID(bundleID string) bool {
+	return matchesBundlePattern(bundleID, p.bundlePattern)
+}
+
+// CheckSigningMaterial checks the current files without invoking a signing tool
+// or decrypting the private key. Repeat this for each job to cover rotations.
+func (c ZSignConfig) CheckSigningMaterial(now time.Time) (*SigningProfile, error) {
+	if err := c.checkSigningFiles(); err != nil {
+		return nil, err
 	}
-	raw, err := os.ReadFile(provPath)
+	profile, err := readSigningProfile(c.ProvisionPath, c.AllowedTeamIDs)
 	if err != nil {
-		return fmt.Errorf("read server provisioning profile: %w", err)
+		return nil, err
+	}
+	if !now.Before(profile.ExpiresAt) {
+		return nil, fmt.Errorf("DROPLANE_ZSIGN_PROVISION has expired or lacks ExpirationDate")
+	}
+	return profile, nil
+}
+
+func (c ZSignConfig) checkSigningFiles() error {
+	if !c.Enabled() {
+		return fmt.Errorf("DROPLANE_ZSIGN_P12 and DROPLANE_ZSIGN_PROVISION must both be configured")
+	}
+	if c.CertPath != "" && c.P12Password != "" {
+		return fmt.Errorf("DROPLANE_ZSIGN_CERT cannot be used with DROPLANE_ZSIGN_P12_PASSWORD")
+	}
+	for _, file := range []struct {
+		name, path string
+		private    bool
+	}{
+		{"DROPLANE_ZSIGN_P12", c.P12Path, true},
+		{"DROPLANE_ZSIGN_PROVISION", c.ProvisionPath, false},
+		{"DROPLANE_ZSIGN_CERT", c.CertPath, false},
+	} {
+		if file.path == "" {
+			continue
+		}
+		fi, err := os.Lstat(file.path)
+		if err != nil || !fi.Mode().IsRegular() || fi.Size() <= 0 || fi.Size() > maxVerifyMetadataBytes {
+			return fmt.Errorf("%s requires a nonempty regular file (no symlink, max 8 MiB)", file.name)
+		}
+		if runtime.GOOS != "windows" {
+			if file.private && fi.Mode().Perm()&0o077 != 0 {
+				return fmt.Errorf("%s must be owner-only (use mode 0600 or 0400)", file.name)
+			}
+			if fi.Mode().Perm()&0o022 != 0 {
+				return fmt.Errorf("%s must not be writable by group or others", file.name)
+			}
+		}
+		f, err := os.Open(file.path)
+		if err != nil {
+			return fmt.Errorf("%s is unreadable", file.name)
+		}
+		_ = f.Close()
+	}
+	return nil
+}
+
+// ValidateBundleIDAgainstProfile checks the profile's bundle and team scope.
+func ValidateBundleIDAgainstProfile(provPath, bundleID string, allowedTeamIDs ...string) error {
+	profile, err := readSigningProfile(provPath, allowedTeamIDs)
+	if err != nil {
+		return err
+	}
+	if !profile.AllowsBundleID(bundleID) {
+		return fmt.Errorf("ipa bundle_id does not match server provisioning profile")
+	}
+	return nil
+}
+
+func readSigningProfile(provPath string, allowedTeamIDs []string) (*SigningProfile, error) {
+	raw, err := readRegularFileBounded(provPath, maxVerifyMetadataBytes)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read DROPLANE_ZSIGN_PROVISION")
 	}
 	prov, err := artifact.ParseMobileProvision(raw)
 	if err != nil {
-		return fmt.Errorf("parse server provisioning profile: %w", err)
+		return nil, fmt.Errorf("cannot parse DROPLANE_ZSIGN_PROVISION")
+	}
+	if len(prov.TeamIdentifier) == 0 || strings.TrimSpace(prov.TeamIdentifier[0]) == "" {
+		return nil, fmt.Errorf("provisioning profile missing TeamIdentifier")
 	}
 	appID, _ := prov.Entitlements["application-identifier"].(string)
 	appID = strings.TrimSpace(appID)
 	if appID == "" {
-		return fmt.Errorf("server provisioning profile missing application-identifier entitlement")
+		return nil, fmt.Errorf("server provisioning profile missing application-identifier entitlement")
 	}
 	dot := strings.IndexByte(appID, '.')
 	if dot <= 0 || dot+1 >= len(appID) {
-		return fmt.Errorf("invalid application-identifier in provisioning profile")
+		return nil, fmt.Errorf("invalid application-identifier in provisioning profile")
 	}
 	appIDPrefix := appID[:dot]
 	pattern := appID[dot+1:]
@@ -129,15 +209,12 @@ func ValidateBundleIDAgainstProfile(provPath, bundleID string, allowedTeamIDs ..
 			}
 		}
 		if !matchedPrefix {
-			return fmt.Errorf("provisioning profile application-identifier prefix %q mismatches ApplicationIdentifierPrefix", appIDPrefix)
+			return nil, fmt.Errorf("provisioning profile application-identifier prefix mismatches ApplicationIdentifierPrefix")
 		}
 	}
 	// 2. When AllowedTeamIDs is configured, strictly verify against the profile's declared TeamIdentifier
 	// (never conflating App ID Prefix with Team ID).
 	if len(allowedTeamIDs) > 0 {
-		if len(prov.TeamIdentifier) == 0 {
-			return fmt.Errorf("provisioning profile missing TeamIdentifier required by DROPLANE_ZSIGN_ALLOWED_TEAM_IDS")
-		}
 		allowedSet := make(map[string]struct{}, len(allowedTeamIDs))
 		for _, t := range allowedTeamIDs {
 			if s := strings.TrimSpace(t); s != "" {
@@ -152,14 +229,21 @@ func ValidateBundleIDAgainstProfile(provPath, bundleID string, allowedTeamIDs ..
 			}
 		}
 		if !matchedTeam {
-			return fmt.Errorf("provisioning profile TeamIdentifier is not in authorized teams")
+			return nil, fmt.Errorf("provisioning profile TeamIdentifier is not in authorized teams")
 		}
 	}
 
-	if !matchesBundlePattern(bundleID, pattern) {
-		return fmt.Errorf("ipa bundle_id %q does not match server provisioning profile pattern %q", bundleID, pattern)
-	}
-	return nil
+	sum := sha256.Sum256(raw)
+	teamEntitlement, _ := prov.Entitlements["com.apple.developer.team-identifier"].(string)
+	return &SigningProfile{
+		SHA256:                hex.EncodeToString(sum[:]),
+		ExpiresAt:             prov.ExpirationDate,
+		bundlePattern:         pattern,
+		appIDPrefix:           appIDPrefix,
+		teamIdentifiers:       prov.TeamIdentifier,
+		teamEntitlement:       strings.TrimSpace(teamEntitlement),
+		developerCertificates: prov.DeveloperCertificates,
+	}, nil
 }
 
 func matchesBundlePatternList(bundleID string, patterns []string) bool {
@@ -217,16 +301,8 @@ func ResignWithZSign(ctx context.Context, cfg ZSignConfig, inputIPA, outputIPA s
 	if _, err := exec.LookPath(bin); err != nil {
 		return fmt.Errorf("zsign binary %q not found in PATH", bin)
 	}
-	if _, err := os.Stat(cfg.P12Path); err != nil {
-		return fmt.Errorf("p12/key file unreadable")
-	}
-	if cfg.CertPath != "" {
-		if _, err := os.Stat(cfg.CertPath); err != nil {
-			return fmt.Errorf("certificate file unreadable")
-		}
-	}
-	if _, err := os.Stat(cfg.ProvisionPath); err != nil {
-		return fmt.Errorf("mobileprovision unreadable")
+	if err := cfg.checkSigningFiles(); err != nil {
+		return err
 	}
 
 	workDir := cfg.WorkDir
@@ -258,9 +334,6 @@ func ResignWithZSign(ctx context.Context, cfg ZSignConfig, inputIPA, outputIPA s
 	var args []string
 	switch {
 	case cfg.CertPath != "":
-		if cfg.P12Password != "" {
-			return fmt.Errorf("zsign password cannot be used with separate PEM cert; provide an unencrypted protected PEM key or use .p12")
-		}
 		args = []string{"-k", cfg.P12Path, "-c", cfg.CertPath}
 
 	case cfg.P12Password != "":

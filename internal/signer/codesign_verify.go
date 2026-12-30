@@ -25,7 +25,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/talisk/droplane/internal/artifact"
 	"howett.net/plist"
 )
 
@@ -85,30 +84,17 @@ func VerifyResignedIPASignature(ctx context.Context, cfg ZSignConfig, ipaPath, e
 	}
 
 	// 1. Validate server provisioning profile and compute its expected digest + authorized App ID Prefix / Teams.
-	if err := ValidateBundleIDAgainstProfile(cfg.ProvisionPath, expectedBundleID, cfg.AllowedTeamIDs...); err != nil {
+	serverProv, err := readSigningProfile(cfg.ProvisionPath, cfg.AllowedTeamIDs)
+	if err != nil {
 		return fmt.Errorf("%w: %v", ErrResignVerifyFailed, err)
 	}
-	serverProvRaw, err := os.ReadFile(cfg.ProvisionPath)
-	if err != nil {
-		return fmt.Errorf("%w: read server provisioning profile: %v", ErrResignVerifyFailed, err)
+	if !serverProv.AllowsBundleID(expectedBundleID) {
+		return fmt.Errorf("%w: bundle ID not authorized by provisioning profile", ErrResignVerifyFailed)
 	}
-	serverProvSum := sha256.Sum256(serverProvRaw)
-	serverProvSHA256 := hex.EncodeToString(serverProvSum[:])
-	serverProv, err := artifact.ParseMobileProvision(serverProvRaw)
-	if err != nil {
-		return fmt.Errorf("%w: parse server provisioning profile: %v", ErrResignVerifyFailed, err)
-	}
-	provAppID, _ := serverProv.Entitlements["application-identifier"].(string)
-	provAppID = strings.TrimSpace(provAppID)
-	dot := strings.IndexByte(provAppID, '.')
-	if dot <= 0 || dot+1 >= len(provAppID) {
-		return fmt.Errorf("%w: invalid server provisioning profile application-identifier", ErrResignVerifyFailed)
-	}
-	expectedAppIDPrefix := provAppID[:dot]
-	expectedSignedAppID := expectedAppIDPrefix + "." + expectedBundleID
+	expectedSignedAppID := serverProv.appIDPrefix + "." + expectedBundleID
 
-	allowedTeamSet := make(map[string]struct{}, len(serverProv.TeamIdentifier))
-	for _, t := range serverProv.TeamIdentifier {
+	allowedTeamSet := make(map[string]struct{}, len(serverProv.teamIdentifiers))
+	for _, t := range serverProv.teamIdentifiers {
 		if s := strings.TrimSpace(t); s != "" {
 			allowedTeamSet[s] = struct{}{}
 		}
@@ -155,17 +141,8 @@ func VerifyResignedIPASignature(ctx context.Context, cfg ZSignConfig, ipaPath, e
 	if err != nil {
 		return fmt.Errorf("%w: load server signing certificate: %v", ErrResignVerifyFailed, err)
 	}
-	if len(serverProv.DeveloperCertificates) > 0 {
-		matchedCert := false
-		for _, rawCert := range serverProv.DeveloperCertificates {
-			if bytes.Equal(rawCert, serverLeaf.Raw) {
-				matchedCert = true
-				break
-			}
-		}
-		if !matchedCert {
-			return fmt.Errorf("%w: server signing certificate is not authorized by server provisioning profile DeveloperCertificates", ErrResignVerifyFailed)
-		}
+	if err := serverProv.validateSigningCertificate(serverLeaf, time.Now()); err != nil {
+		return fmt.Errorf("%w: %v", ErrResignVerifyFailed, err)
 	}
 
 	// 3. Inspect IPA archive strictly (single .app, no symlinks, no duplicate critical files).
@@ -248,7 +225,7 @@ func VerifyResignedIPASignature(ctx context.Context, cfg ZSignConfig, ipaPath, e
 		return fmt.Errorf("%w: read embedded.mobileprovision: %v", ErrResignVerifyFailed, err)
 	}
 	embeddedSum := sha256.Sum256(embeddedProvBytes)
-	if subtle.ConstantTimeCompare([]byte(hex.EncodeToString(embeddedSum[:])), []byte(serverProvSHA256)) != 1 {
+	if subtle.ConstantTimeCompare([]byte(hex.EncodeToString(embeddedSum[:])), []byte(serverProv.SHA256)) != 1 {
 		return fmt.Errorf("%w: embedded.mobileprovision digest mismatch", ErrResignVerifyFailed)
 	}
 
@@ -287,9 +264,6 @@ func VerifyResignedIPASignature(ctx context.Context, cfg ZSignConfig, ipaPath, e
 		return fmt.Errorf("%w: stage server certificate: %v", ErrResignVerifyFailed, err)
 	}
 
-	provTeamEnt, _ := serverProv.Entitlements["com.apple.developer.team-identifier"].(string)
-	provTeamEnt = strings.TrimSpace(provTeamEnt)
-
 	for idx, sl := range slices {
 		if err := verifyMachOSliceCodeSignature(
 			ctx,
@@ -298,7 +272,7 @@ func VerifyResignedIPASignature(ctx context.Context, cfg ZSignConfig, ipaPath, e
 			codeResBytes,
 			expectedBundleID,
 			expectedSignedAppID,
-			provTeamEnt,
+			serverProv.teamEntitlement,
 			allowedTeamSet,
 			configTeamSet,
 			serverLeaf,
@@ -801,11 +775,26 @@ func verifyCMSCodeSignature(
 	return nil
 }
 
+func (p *SigningProfile) validateSigningCertificate(leaf *x509.Certificate, now time.Time) error {
+	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+		return fmt.Errorf("server signing certificate is outside its validity period")
+	}
+	if len(p.developerCertificates) == 0 {
+		return nil
+	}
+	for _, cert := range p.developerCertificates {
+		if bytes.Equal(cert, leaf.Raw) {
+			return nil
+		}
+	}
+	return fmt.Errorf("server signing certificate is not authorized by server provisioning profile DeveloperCertificates")
+}
+
 func loadServerLeafCert(ctx context.Context, cfg ZSignConfig, verifyDir string) (*x509.Certificate, []byte, error) {
 	var certPEM []byte
 	switch {
 	case cfg.CertPath != "":
-		raw, err := os.ReadFile(cfg.CertPath)
+		raw, err := readRegularFileBounded(cfg.CertPath, maxVerifyMetadataBytes)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -813,7 +802,7 @@ func loadServerLeafCert(ctx context.Context, cfg ZSignConfig, verifyDir string) 
 
 	default:
 		// Check if P12Path itself already contains PEM certificate block(s).
-		raw, err := os.ReadFile(cfg.P12Path)
+		raw, err := readRegularFileBounded(cfg.P12Path, maxVerifyMetadataBytes)
 		if err != nil {
 			return nil, nil, err
 		}

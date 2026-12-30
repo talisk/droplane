@@ -25,7 +25,6 @@ const (
 	cookie2FASetup       = "droplane_2fa_setup"
 	cookieOIDCState      = "droplane_oidc_state"
 	cookieRecoveryFlash  = "droplane_rc_flash"
-	settingAllowTokLogin = "allow_token_login"
 	totpSecretPurpose    = "admin-totp-secret"
 	max2FAChallengeTries = 5
 )
@@ -238,6 +237,10 @@ func (s *Server) bootstrapAdminAccount(ctx context.Context) error {
 	return s.store.UpsertAdminAccount(ctx, username, pwHash, s.now())
 }
 
+func (s *Server) tokenLoginPolicyHash() string {
+	return auth.HashOpaqueToken("droplane-token-login-v1:" + s.cfg.AdminToken)
+}
+
 func (s *Server) isTokenLoginAllowed(ctx context.Context) (allowed bool, envForced bool) {
 	if s.isOIDCOnly() {
 		return false, true
@@ -245,7 +248,7 @@ func (s *Server) isTokenLoginAllowed(ctx context.Context) (allowed bool, envForc
 	if s.cfg.AdminAllowTokenLogin != nil {
 		return *s.cfg.AdminAllowTokenLogin, true
 	}
-	val, found, err := s.store.GetAdminSetting(ctx, settingAllowTokLogin)
+	val, found, err := s.store.GetAdminSetting(ctx, store.AllowTokenLoginSetting)
 	if err != nil {
 		// Fail closed if policy storage cannot be read.
 		return false, false
@@ -253,7 +256,7 @@ func (s *Server) isTokenLoginAllowed(ctx context.Context) (allowed bool, envForc
 	if !found {
 		return true, false
 	}
-	return val != "0" && strings.ToLower(val) != "false", false
+	return val == "1" || strings.EqualFold(val, "true"), false
 }
 
 func (s *Server) currentAdminSession(r *http.Request) (*store.AdminSession, bool) {
@@ -310,6 +313,8 @@ func (s *Server) buildAdminSession(r *http.Request, subject, displayName, authMe
 	policyHash := ""
 	if authMethod == "oidc" {
 		policyHash = s.oidcPolicyHash()
+	} else if authMethod == "token" {
+		policyHash = s.tokenLoginPolicyHash()
 	}
 	sess = &store.AdminSession{
 		TokenHash:         auth.HashOpaqueToken(rawToken),
@@ -557,6 +562,8 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/admin", http.StatusSeeOther)
 
 	case "token":
+		s.tokenLoginMu.Lock()
+		defer s.tokenLoginMu.Unlock()
 		allowed, _ := s.isTokenLoginAllowed(r.Context())
 		if !allowed {
 			http.Redirect(w, r, "/admin?local=1&err="+url.QueryEscape("已禁用管理员令牌网页登录，请使用独立账号或 OIDC"), http.StatusSeeOther)
@@ -1237,7 +1244,8 @@ func (s *Server) handleAdmin2FADisable(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminToggleTokenLogin(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireAdminPost(w, r); !ok {
+	sess, ok := s.requireAdminPost(w, r)
+	if !ok {
 		return
 	}
 	if s.isOIDCOnly() {
@@ -1256,14 +1264,20 @@ func (s *Server) handleAdminToggleTokenLogin(w http.ResponseWriter, r *http.Requ
 			return
 		}
 	}
-	val := "0"
-	msg := "已禁用管理员令牌网页登录（CLI 与 REST API 不受影响）"
+	msg := "已禁用管理员令牌网页登录并注销所有令牌会话（CLI 与 REST API 不受影响）"
 	if allow {
-		val = "1"
 		msg = "已重新允许管理员令牌网页登录"
 	}
-	if err := s.store.SetAdminSetting(r.Context(), settingAllowTokLogin, val, s.now()); err != nil {
+	s.tokenLoginMu.Lock()
+	err := s.store.SetTokenLogin(r.Context(), sess, allow, s.now())
+	s.tokenLoginMu.Unlock()
+	if err != nil {
 		http.Redirect(w, r, "/admin/security?err="+url.QueryEscape("保存登录策略失败"), http.StatusSeeOther)
+		return
+	}
+	if !allow && sess.AuthMethod == "token" {
+		s.clearCookie(w, cookieAdminSession, "/admin", http.SameSiteLaxMode)
+		http.Redirect(w, r, "/admin?local=1", http.StatusSeeOther)
 		return
 	}
 	http.Redirect(w, r, "/admin/security?msg="+url.QueryEscape(msg), http.StatusSeeOther)

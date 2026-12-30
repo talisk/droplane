@@ -18,7 +18,7 @@
         <span class="brand-env">Console</span>
       </div>
       <p class="subtitle" style="margin-bottom: 18px;">
-        {{if .OIDCOnly}}当前已启用强制 OIDC 单点登录模式，请通过身份提供方完成验证。{{else if or .HasLocalAccount .OIDCEnabled}}请验证管理员身份以访问部署控制台。{{else}}请输入管理员令牌以访问部署管理台。{{end}}
+        {{if .OIDCOnly}}当前已启用强制 OIDC 单点登录模式，请通过身份提供方完成验证。{{else if or .HasLocalAccount .OIDCEnabled}}请验证管理员身份以访问部署控制台。{{else if .TokenLoginAllowed}}请输入管理员令牌以访问部署管理台。{{else}}当前没有可用的网页登录方式，请联系服务器管理员。{{end}}
       </p>
 
       {{if .Error}}

@@ -216,9 +216,11 @@ fi
 		signTok   = "sign-scoped-token-0123456789"
 	)
 
+	t.Setenv("DROPLANE_ZSIGN_REQUIRE_SIGN_TOKEN", "true")
 	srv, _ := newTestServer(t, func(c *Config) {
 		c.UploadTokens = []string{uploadTok}
 		c.SignTokens = []string{"corpapp:" + signTok}
+		c.RequireSignToken = DefaultConfig().RequireSignToken
 		c.ZSign = signer.ZSignConfig{
 			BinaryPath:       mockZSign,
 			P12Path:          srvKeyPath,
@@ -392,6 +394,12 @@ fi
 	}, "good.ipa", goodIPA)
 	if r1.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for ordinary upload token requesting resign, got %d (%s)", r1.Code, r1.Body.String())
+	}
+	admin := multipartUpload(t, srv, srv.cfg.AdminToken, map[string]string{
+		"app": "corpapp", "kind": "ios-adhoc", "resign": "true", "silent": "true",
+	}, "good.ipa", goodIPA)
+	if admin.Code != http.StatusForbidden {
+		t.Fatalf("dedicated token required, got %d for admin", admin.Code)
 	}
 
 	// 2. SignToken with non-matching bundle_id or app-bundle binding mismatch MUST be rejected with 403 and NEVER invoke zsign.

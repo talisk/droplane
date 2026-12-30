@@ -74,11 +74,11 @@ func printUsage(w io.Writer) {
 Usage:
   droplane serve   [flags]                       Start the Droplane HTTP server
   droplane publish <web|android|ios|bundle> ...  Package, sign (iOS), and publish one or multiple artifacts
-  droplane group   create --tokens t1,t2,...     Combine existing releases into a unified OS-routing page
+  droplane group   <create|revoke> ...           Create or revoke a multi-OS routing release group
   droplane list    [--app ...] [--kind ...]      List active releases
   droplane revoke  <token>                       Revoke a release and delete stored files
   droplane stats   [--json]                      Show server storage & release metrics
-  droplane doctor                                Check local signing toolchain and server health
+  droplane doctor  [flags]                       Check local signing toolchain, server health, and token auth
   droplane init    [--project] [--force]         Create ~/.config/droplane/config.toml or .droplane.yaml
   droplane admin   <hash-password|reset-2fa|reset-password>  Offline admin password & 2FA recovery helpers
   droplane version                               Print binary version
@@ -137,6 +137,9 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		_ = httpSrv.Shutdown(shutCtx)
 	}()
 
+	for _, w := range srv.StartupWarnings() {
+		fmt.Fprintf(stderr, "warning: %s\n", w)
+	}
 	fmt.Fprintf(stdout, "Droplane %s listening on %s (base=%s preview_domain=%q)\n",
 		Version, cfg.ListenAddr, cfg.BaseURL, cfg.PreviewDomain)
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -146,13 +149,28 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func printPublishUsage(w io.Writer) {
+	fmt.Fprint(w, `Usage:
+  droplane publish web     [path] [flags]   Pack a build directory (e.g. ./dist) or .zip and publish a Web preview
+  droplane publish android [apk]  [flags]   Upload an Android .apk and generate mobile install page + QR
+  droplane publish ios     [path] [flags]   Publish iOS build (--mode adhoc|trollstore|testflight)
+  droplane publish bundle  [flags]          Publish multiple platforms under one smart-routing QR (/g/<token>)
+
+Run `+"`droplane publish <platform> --help`"+` for platform-specific flags.
+`)
+}
+
 func runPublish(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: droplane publish <web|android|ios|bundle> [path] [flags]")
+		printPublishUsage(stderr)
 		return 2
 	}
 
 	platform := strings.ToLower(args[0])
+	if platform == "help" || platform == "-h" || platform == "--help" {
+		printPublishUsage(stdout)
+		return 0
+	}
 	if platform == "bundle" || platform == "multi" {
 		return runPublishBundle(args[1:], stdout, stderr)
 	}
@@ -254,10 +272,14 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 		positionalPath = fs.Arg(0)
 	}
 
-	var serverURL, token string
+	var client *Client
 	if !dryRun {
-		var resolveErr error
-		serverURL, token, resolveErr = ResolveServerAndToken(gcfg, serverFlag, tokenFlag)
+		serverURL, token, resolveErr := ResolveServerAndToken(gcfg, serverFlag, tokenFlag)
+		if resolveErr != nil {
+			fmt.Fprintf(stderr, "error: %v\n", resolveErr)
+			return 1
+		}
+		client, resolveErr = NewClientWithCA(serverURL, token, gcfg.CAFile)
 		if resolveErr != nil {
 			fmt.Fprintf(stderr, "error: %v\n", resolveErr)
 			return 1
@@ -337,7 +359,16 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 		}
 		src := firstNonEmptyStr(positionalPath, pcfg.IOS.Archive, pcfg.IOS.IPA, DetectIOSArtifact(cwd))
 
-		switch strings.ToLower(iosMode) {
+		mode := strings.ToLower(iosMode)
+		if !dryRun {
+			trollStore := mode == "trollstore" || mode == "troll"
+			remoteSign := resignRemote && (mode == "adhoc" || mode == "ad-hoc")
+			if err := client.checkPublishPolicy(ctx, trollStore, remoteSign); err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+		}
+		switch mode {
 		case "adhoc", "ad-hoc":
 			params.Kind = model.KindIOSAdHoc
 			if src == "" {
@@ -449,7 +480,7 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 		}
 
 	default:
-		fmt.Fprintf(stderr, "error: unknown platform %q (expected: web, android, ios)\n", platform)
+		fmt.Fprintf(stderr, "error: unknown platform %q (expected: web, android, ios, bundle)\n", platform)
 		return 2
 	}
 
@@ -474,7 +505,6 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	client := NewClient(strings.TrimRight(serverURL, "/"), token)
 	res, err := client.CreateRelease(ctx, params)
 	if err != nil {
 		fmt.Fprintf(stderr, "publish failed: %v\n", err)
@@ -580,7 +610,11 @@ func runList(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	client := NewClient(strings.TrimRight(serverURL, "/"), token)
+	client, err := NewClientWithCA(strings.TrimRight(serverURL, "/"), token, gcfg.CAFile)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
 	list, err := client.ListReleases(context.Background(), app, kind, includeClosed, limit)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
@@ -629,7 +663,11 @@ func runRevoke(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	relToken := fs.Arg(0)
-	client := NewClient(strings.TrimRight(serverURL, "/"), token)
+	client, err := NewClientWithCA(strings.TrimRight(serverURL, "/"), token, gcfg.CAFile)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
 	res, err := client.RevokeRelease(context.Background(), relToken)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
@@ -662,8 +700,10 @@ func runStats(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var serverFlag, tokenFlag string
+	var jsonOut bool
 	fs.StringVar(&serverFlag, "server", "", "Droplane server URL (overrides config/env)")
 	fs.StringVar(&tokenFlag, "token", "", "Admin token (overrides config/env)")
+	fs.BoolVar(&jsonOut, "json", true, "Print JSON metrics output")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -672,7 +712,11 @@ func runStats(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	client := NewClient(strings.TrimRight(serverURL, "/"), token)
+	client, err := NewClientWithCA(strings.TrimRight(serverURL, "/"), token, gcfg.CAFile)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
 	st, err := client.Stats(context.Background())
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
@@ -685,12 +729,28 @@ func runStats(args []string, stdout, stderr io.Writer) int {
 }
 
 func runDoctor(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var serverFlag, tokenFlag, caFlag string
+	fs.StringVar(&serverFlag, "server", "", "Droplane server URL (overrides config/env)")
+	fs.StringVar(&tokenFlag, "token", "", "Droplane Bearer token (overrides config/env)")
+	fs.StringVar(&caFlag, "ca-file", "", "Optional PEM root CA file (overrides config/env)")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+
 	cfgPath := DefaultConfigPath()
 	gcfg, err := LoadGlobalConfig(cfgPath)
+	hasFailure := false
+
 	fmt.Fprintf(stdout, "Droplane Doctor (%s/%s)\n", runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(stdout, "Config path: %s\n", cfgPath)
 	if err != nil {
 		fmt.Fprintf(stdout, "  [FAIL] config parse: %v\n", err)
+		hasFailure = true
 	} else if fi, statErr := os.Stat(cfgPath); statErr == nil {
 		perm := fi.Mode().Perm()
 		if perm&0o077 != 0 {
@@ -702,9 +762,22 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "  [INFO] config not created yet (run `droplane init`)\n")
 	}
 
+	caFile := gcfg.CAFile
+	if strings.TrimSpace(caFlag) != "" {
+		caFile = expandHome(strings.TrimSpace(caFlag))
+	}
+	if caFile != "" {
+		if _, statErr := os.Stat(caFile); statErr == nil {
+			fmt.Fprintf(stdout, "  [OK]   custom CA file %s\n", caFile)
+		} else {
+			fmt.Fprintf(stdout, "  [FAIL] custom CA file missing at %s\n", caFile)
+			hasFailure = true
+		}
+	}
+
 	fmt.Fprintln(stdout, "\nLocal Toolchain:")
 	for _, bin := range []string{"xcodebuild", "codesign", "xcrun", "security", "zsign", "ldid", "git"} {
-		if p, err := exec.LookPath(bin); err == nil {
+		if p, lookErr := exec.LookPath(bin); lookErr == nil {
 			fmt.Fprintf(stdout, "  [OK]   %-12s %s\n", bin, p)
 		} else {
 			fmt.Fprintf(stdout, "  [MISS] %-12s not in PATH\n", bin)
@@ -712,30 +785,89 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if gcfg.IOS.ASCKeyPath != "" {
-		if _, err := os.Stat(gcfg.IOS.ASCKeyPath); err == nil {
+		if _, statErr := os.Stat(gcfg.IOS.ASCKeyPath); statErr == nil {
 			fmt.Fprintf(stdout, "  [OK]   ASC .p8 key  %s\n", gcfg.IOS.ASCKeyPath)
 		} else {
 			fmt.Fprintf(stdout, "  [FAIL] ASC .p8 key  missing at %s\n", gcfg.IOS.ASCKeyPath)
+			hasFailure = true
 		}
 	}
 
-	if gcfg.Server != "" {
-		fmt.Fprintf(stdout, "\nServer Connectivity (%s):\n", gcfg.Server)
-		client := NewClient(gcfg.Server, gcfg.Token)
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer cancel()
-		if err := client.Health(ctx); err != nil {
-			fmt.Fprintf(stdout, "  [FAIL] /healthz: %v\n", err)
-		} else {
-			fmt.Fprintf(stdout, "  [OK]   /healthz reachable\n")
+	targetServer := strings.TrimRight(strings.TrimSpace(serverFlag), "/")
+	if targetServer == "" {
+		targetServer = strings.TrimRight(strings.TrimSpace(gcfg.Server), "/")
+	}
+	targetToken := strings.TrimSpace(tokenFlag)
+	if targetToken == "" && strings.TrimSpace(serverFlag) == "" {
+		targetToken = strings.TrimSpace(gcfg.Token)
+	} else if targetToken == "" && strings.TrimSpace(serverFlag) != "" {
+		if _, resolvedTok, resErr := ResolveServerAndToken(gcfg, serverFlag, ""); resErr == nil {
+			targetToken = resolvedTok
 		}
-		if gcfg.Token != "" {
-			if _, err := client.Stats(ctx); err != nil {
-				fmt.Fprintf(stdout, "  [INFO] /api/v1/stats: %v (normal if using upload-only token)\n", err)
+	}
+
+	if targetServer == "" {
+		fmt.Fprintln(stdout, "\nServer Connectivity:")
+		fmt.Fprintf(stdout, "  [WARN] server not configured yet (edit %s or set DROPLANE_SERVER)\n", cfgPath)
+		if hasFailure {
+			return 1
+		}
+		return 0
+	}
+
+	fmt.Fprintf(stdout, "\nServer Connectivity (%s):\n", targetServer)
+	client, clientErr := NewClientWithCA(targetServer, targetToken, caFile)
+	if clientErr != nil {
+		fmt.Fprintf(stdout, "  [FAIL] client init: %v\n", clientErr)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	healthOK := false
+	if healthErr := client.Health(ctx); healthErr != nil {
+		fmt.Fprintf(stdout, "  [FAIL] /healthz: %v\n", healthErr)
+		lowerErr := strings.ToLower(healthErr.Error())
+		if strings.Contains(lowerErr, "x509:") || strings.Contains(lowerErr, "certificate") || strings.Contains(lowerErr, "unknown authority") {
+			fmt.Fprintf(stdout, "         hint: for private/self-signed CA, set ca_file in %s, DROPLANE_CA_FILE, or SSL_CERT_FILE=/path/to/ca.crt\n", cfgPath)
+		}
+		hasFailure = true
+	} else {
+		fmt.Fprintf(stdout, "  [OK]   /healthz reachable\n")
+		healthOK = true
+	}
+
+	if targetToken == "" {
+		fmt.Fprintf(stdout, "  [WARN] token not configured yet (set token in %s or DROPLANE_TOKEN)\n", cfgPath)
+	} else if healthOK {
+		who, statusCode, whoErr := client.AuthWhoAmI(ctx)
+		if whoErr == nil && who != nil {
+			scopeDetail := ""
+			if len(who.AllowedApps) > 0 {
+				scopeDetail = fmt.Sprintf(", apps=%s", strings.Join(who.AllowedApps, "+"))
+			}
+			fmt.Fprintf(stdout, "  [OK]   token authenticated (role=%s%s)\n", who.Role, scopeDetail)
+			if who.AllowTrollStore != nil && !*who.AllowTrollStore {
+				fmt.Fprintln(stdout, "  [INFO] ios-trollstore publishing is disabled on this server")
+			}
+		} else if statusCode == http.StatusNotFound {
+			// Fallback for older Droplane servers without /api/v1/auth/whoami.
+			if _, stErr := client.Stats(ctx); stErr != nil {
+				fmt.Fprintf(stdout, "  [INFO] /api/v1/stats: %v (normal if using upload-only token on an older server)\n", stErr)
 			} else {
 				fmt.Fprintf(stdout, "  [OK]   admin token authenticated\n")
 			}
+		} else if statusCode == http.StatusUnauthorized {
+			fmt.Fprintf(stdout, "  [FAIL] token rejected by server (%v)\n", whoErr)
+			hasFailure = true
+		} else {
+			fmt.Fprintf(stdout, "  [FAIL] /api/v1/auth/whoami: %v\n", whoErr)
+			hasFailure = true
 		}
+	}
+
+	if hasFailure {
+		return 1
 	}
 	return 0
 }
@@ -1021,7 +1153,15 @@ func runPublishBundle(args []string, stdout, stderr io.Writer) int {
 
 	ctx := context.Background()
 	gitMeta := DetectGitMeta(cwd)
-	client := NewClient(strings.TrimRight(serverURL, "/"), token)
+	client, err := NewClientWithCA(strings.TrimRight(serverURL, "/"), token, gcfg.CAFile)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if err := client.checkPublishPolicy(ctx, iosTrollPath != "", resignRemote && iosAdHocPath != ""); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
 	iosOpts := signer.IOSOptions{
 		TeamID:           teamID,
 		SigningIdentity:  signIdentity,
@@ -1235,10 +1375,23 @@ func runPublishBundle(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func printGroupUsage(w io.Writer) {
+	fmt.Fprint(w, `Usage:
+  droplane group create --tokens <tok1,tok2,...> [flags]  Combine existing releases into a unified OS-routing page (/g/<token>)
+  droplane group revoke [--revoke-releases] <token>       Revoke a release group (and optionally cascade-delete child releases)
+
+Run `+"`droplane group <create|revoke> --help`"+` for subcommand flags.
+`)
+}
+
 func runGroup(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: droplane group <create|revoke> [flags]")
+		printGroupUsage(stderr)
 		return 2
+	}
+	if args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
+		printGroupUsage(stdout)
+		return 0
 	}
 	gcfg, err := LoadGlobalConfig("")
 	if err != nil {
@@ -1290,7 +1443,11 @@ func runGroup(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
-		client := NewClient(strings.TrimRight(serverURL, "/"), token)
+		client, err := NewClientWithCA(strings.TrimRight(serverURL, "/"), token, gcfg.CAFile)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
 		grp, err := client.CreateGroup(context.Background(), CreateGroupParams{
 			App:     appSlug,
 			AppName: appName,
@@ -1342,7 +1499,11 @@ func runGroup(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
-		client := NewClient(strings.TrimRight(serverURL, "/"), token)
+		client, err := NewClientWithCA(strings.TrimRight(serverURL, "/"), token, gcfg.CAFile)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
 		res, err := client.RevokeGroup(context.Background(), fs.Arg(0), revokeReleases)
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)

@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -68,6 +69,43 @@ func ownerScopeForRetention(p *tokenPrincipal) string {
 	return p.TokenID
 }
 
+func (s *Server) handleAPIWhoAmI(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	principal, ok := s.authenticateAPI(r)
+	if !ok {
+		writeAPIError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var allowedApps []string
+	if len(principal.AllowedApps) > 0 {
+		allowedApps = make([]string, 0, len(principal.AllowedApps))
+		for app := range principal.AllowedApps {
+			allowedApps = append(allowedApps, app)
+		}
+		sort.Strings(allowedApps)
+	}
+	resp := map[string]any{
+		"authenticated":    true,
+		"role":             principal.Role,
+		"can_resign":       principal.CanResign,
+		"allow_trollstore": s.cfg.trollStoreAllowed(),
+	}
+	if len(allowedApps) > 0 {
+		resp["allowed_apps"] = allowedApps
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// Apply the publication policy to new releases and groups only. Existing links
+// keep their normal expiry and revocation semantics.
+func (s *Server) rejectDisabledKind(w http.ResponseWriter, kind model.Kind) bool {
+	if kind == model.KindIOSTrollStore && !s.cfg.trollStoreAllowed() {
+		writeAPIError(w, http.StatusForbidden, "ios-trollstore publishing is disabled on this server")
+		return true
+	}
+	return false
+}
+
 func (s *Server) handleAPICreateRelease(w http.ResponseWriter, r *http.Request) {
 	principal, ok := s.authenticateAPI(r)
 	if !ok {
@@ -93,6 +131,9 @@ func (s *Server) handleAPICreateJSON(w http.ResponseWriter, r *http.Request, pri
 	var req jsonCreateRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid json payload")
+		return
+	}
+	if s.rejectDisabledKind(w, model.Kind(strings.ToLower(strings.TrimSpace(string(req.Kind))))) {
 		return
 	}
 	if req.Kind != model.KindIOSTestFlight {
@@ -333,10 +374,16 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 				return
 			}
 			fields[name] = strings.TrimSpace(string(val))
+			if name == "kind" {
+				fields[name] = strings.ToLower(fields[name])
+				if s.rejectDisabledKind(w, model.Kind(fields[name])) {
+					return
+				}
+			}
 		}
 	}
 
-	kind := model.Kind(strings.ToLower(fields["kind"]))
+	kind := model.Kind(fields["kind"])
 	if !model.ValidKind(kind) {
 		writeAPIError(w, http.StatusBadRequest, "invalid or missing kind (expected: web, android, ios-adhoc, ios-trollstore, ios-testflight)")
 		return
@@ -567,7 +614,7 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 		// plus pre-resign & post-resign IPA validation and app/bundle/team/profile policy verification.
 		if kind == model.KindIOSAdHoc && (fields["resign"] == "true" || fields["resign"] == "1") {
 			if !principal.CanResign {
-				writeAPIError(w, http.StatusForbidden, "server-side resign requires admin or dedicated sign token")
+				writeAPIError(w, http.StatusForbidden, "token is not authorized for server-side resigning")
 				return
 			}
 			if !s.cfg.ZSign.Enabled() {
@@ -584,16 +631,17 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 				writeAPIError(w, http.StatusForbidden, "app or bundle_id is not authorized for server-side resigning")
 				return
 			}
-			if err := signer.ValidateBundleIDAgainstProfile(s.cfg.ZSign.ProvisionPath, targetBundleID, s.cfg.ZSign.AllowedTeamIDs...); err != nil {
-				writeAPIError(w, http.StatusForbidden, "ipa bundle_id or team does not match server provisioning profile")
-				return
-			}
-			_, provDigest, provErr := fileSizeAndSHA256(s.cfg.ZSign.ProvisionPath)
+			profile, provErr := s.cfg.ZSign.CheckSigningMaterial(s.now())
 			if provErr != nil {
-				writeAPIError(w, http.StatusInternalServerError, "server provisioning profile unreadable")
+				log.Printf("droplane zsign audit: status=rejected_signing_material principal=%s app=%s reason=%v", principal.TokenID, appSlug, provErr)
+				writeAPIError(w, http.StatusForbidden, "server signing credentials or provisioning profile failed policy checks")
 				return
 			}
-			serverProvSHA256 = provDigest
+			if !profile.AllowsBundleID(targetBundleID) {
+				writeAPIError(w, http.StatusForbidden, "ipa bundle_id does not match server provisioning profile")
+				return
+			}
+			serverProvSHA256 = profile.SHA256
 
 			// Measure exact uncompressed payload of inputIPA BEFORE spawning zsign so a compressed
 			// IPA ZIP bomb cannot burst past MaxStorageBytes inside zsign's temporary unpack directory.
@@ -729,7 +777,8 @@ func (s *Server) handleAPICreateMultipart(w http.ResponseWriter, r *http.Request
 				writeAPIError(w, http.StatusForbidden, "resigned ipa bundle_id does not match authorized target")
 				return
 			}
-			if !ipaInfo.ProvisionValid || subtle.ConstantTimeCompare([]byte(ipaInfo.ProvisionSHA256), []byte(serverProvSHA256)) != 1 || !ipaInfo.HasCodeSignature {
+			if !ipaInfo.ProvisionValid || ipaInfo.ProvisionExpiresAt == nil || !s.now().Before(*ipaInfo.ProvisionExpiresAt) ||
+				subtle.ConstantTimeCompare([]byte(ipaInfo.ProvisionSHA256), []byte(serverProvSHA256)) != 1 || !ipaInfo.HasCodeSignature {
 				log.Printf("droplane zsign audit: status=rejected_profile_mismatch principal=%s app=%s bundle_id=%s", principal.TokenID, appSlug, ipaInfo.BundleID)
 				writeAPIError(w, http.StatusForbidden, "resigned ipa does not contain expected server provisioning profile and signature")
 				return
@@ -1112,6 +1161,9 @@ func (s *Server) handleAPICreateGroup(w http.ResponseWriter, r *http.Request) {
 		}
 		if principal.Role != "admin" && rel.OwnerID != principal.TokenID {
 			writeAPIError(w, http.StatusForbidden, "upload tokens can only group releases created by the same token")
+			return
+		}
+		if s.rejectDisabledKind(w, rel.Kind) {
 			return
 		}
 		if firstRel == nil {

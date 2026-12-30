@@ -1093,6 +1093,13 @@ func TestAdminStandaloneAuth2FAAndOIDCFlows(t *testing.T) {
 	if disableTokRec.Code != http.StatusSeeOther {
 		t.Fatalf("disable token login failed: %d", disableTokRec.Code)
 	}
+	cleared := disableTokRec.Result().Cookies()
+	if len(cleared) != 1 || cleared[0].Name != cookieAdminSession || cleared[0].MaxAge >= 0 || cleared[0].Path != "/admin" {
+		t.Fatal("expected the current token cookie to be cleared")
+	}
+	if _, ok := srv.currentAdminSession(disableTokReq); ok {
+		t.Fatal("old token login cookie still grants a session after disabling web login")
+	}
 
 	blockedTokReq := httptest.NewRequest(http.MethodPost, "/admin/login", strings.NewReader("mode=token&token=admin-secret-token-0123456789"))
 	blockedTokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")

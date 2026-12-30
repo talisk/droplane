@@ -8,9 +8,9 @@ RUN go mod download && go mod verify
 COPY cmd ./cmd
 COPY internal ./internal
 COPY skill ./skill
-ARG VERSION=0.1.0
+ARG VERSION=0.1.0-dev
 ARG COMMIT=docker
-RUN CGO_ENABLED=0 go build \
+RUN CGO_ENABLED=0 go build -trimpath \
     -ldflags="-s -w -X github.com/talisk/droplane/internal/cli.Version=${VERSION} -X github.com/talisk/droplane/internal/cli.Commit=${COMMIT}" \
     -o /out/droplane ./cmd/droplane
 

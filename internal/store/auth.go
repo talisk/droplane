@@ -42,7 +42,7 @@ type AdminSession struct {
 	DisplayName       string
 	AuthMethod        string // "password", "password+2fa", "password+recovery", "oidc", "token"
 	CredentialVersion int64
-	PolicyHash        string // binds OIDC sessions to issuer + allowlist policy fingerprint
+	PolicyHash        string // binds OIDC or token sessions to the active login policy
 	UserAgent         string
 	RemoteIP          string
 	CreatedAt         time.Time
@@ -749,13 +749,40 @@ func (s *Store) GetAdminSetting(ctx context.Context, key string) (string, bool, 
 	return val, true, nil
 }
 
-// SetAdminSetting writes a key/value pair into admin_settings.
-func (s *Store) SetAdminSetting(ctx context.Context, key, value string, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `
+const AllowTokenLoginSetting = "allow_token_login"
+
+// SetTokenLogin revokes all token sessions in the same transaction as disabling login.
+// Re-enabling login must never make a previously issued cookie valid again.
+func (s *Store) SetTokenLogin(ctx context.Context, caller *AdminSession, allow bool, now time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := verifyActiveCallerSessionTx(ctx, tx, caller.TokenHash, caller.CredentialVersion, now.Unix()); err != nil {
+		return err
+	}
+	value := "1"
+	if !allow {
+		value = "0"
+		if _, err := tx.ExecContext(ctx, `DELETE FROM admin_sessions WHERE auth_method = 'token'`); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
 INSERT INTO admin_settings (key, value, updated_at)
 VALUES (?, ?, ?)
 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-`, key, value, now.UTC().Unix())
+`, AllowTokenLoginSetting, value, now.UTC().Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// PurgeStaleTokenSessions applies a changed token or environment override before serving.
+func (s *Store) PurgeStaleTokenSessions(ctx context.Context, allowed bool, policyHash string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM admin_sessions
+WHERE auth_method = 'token' AND (NOT ? OR policy_hash <> ?)`, allowed, policyHash)
 	return err
 }
 
