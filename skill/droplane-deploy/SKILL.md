@@ -17,7 +17,7 @@ Use this skill when the user wants to **deploy, upgrade, configure, harden, back
 - Generate and write server secrets directly on the target host (or pass them via private secret-input channels / stdin, never via CLI flags visible in `ps`).
 - Enforce strict permissions: `/etc/droplane/env` (`root:droplane`, mode `0640`), Docker `.env` (`0600`), `/var/lib/droplane` (`droplane:droplane`, mode `0750`).
 - **Origin isolation for `/admin`**: When `DROPLANE_PREVIEW_DOMAIN` is configured, ensure the reverse proxy also blocks `/w/*` on the primary origin (defense-in-depth alongside Droplane's built-in `404`).
-- **Least-privilege tokens**: Prefer project-scoped upload tokens (`DROPLANE_UPLOAD_TOKENS=app1+app2:<secret>`) for developer machines and CI; reserve `DROPLANE_ADMIN_TOKEN` for administration/cleanup and `DROPLANE_SIGN_TOKENS` for server-side `zsign`.
+- **Least-privilege tokens**: Prefer project-scoped upload tokens (`DROPLANE_UPLOAD_TOKENS=app1+app2:<secret>`) for developer machines and CI; reserve `DROPLANE_ADMIN_TOKEN` for administration and `DROPLANE_SIGN_TOKENS` for server-side `zsign`. To enforce the split, set `DROPLANE_ZSIGN_REQUIRE_SIGN_TOKEN=true` and pin `DROPLANE_ZSIGN_APP_BUNDLES` and `DROPLANE_ZSIGN_ALLOWED_TEAM_IDS`.
 - **Private IdP hygiene**: If using a private LAN/Tailnet IdP (such as homelab `authentik`), **do not** expose it to the public internet — use Hybrid Dual-Mode instead.
 
 ---
@@ -143,7 +143,7 @@ Verify:
    - `DROPLANE_BASE_URL=https://<domain>`
    - `DROPLANE_PREVIEW_DOMAIN=<preview-domain>` (or empty for single-domain mode)
    - `DROPLANE_ADMIN_TOKEN` (generated via `openssl rand -hex 24`)
-   - Optional `DROPLANE_UPLOAD_TOKENS`, `DROPLANE_DATA_ENCRYPTION_KEY`, OIDC, and notification settings
+   - Use scoped `DROPLANE_UPLOAD_TOKENS` and an independent `DROPLANE_DATA_ENCRYPTION_KEY`. Set `DROPLANE_ALLOW_TROLLSTORE=false` if the team prohibits new TrollStore distribution. Revoke existing links separately if required.
    - **Important for Docker behind a reverse proxy**: set `DROPLANE_TRUST_PROXY=true` and set `DROPLANE_TRUSTED_PROXY_CIDRS` explicitly to the reverse proxy's peer IP/CIDR (e.g. Docker bridge gateway `172.18.0.1/32` or `127.0.0.1/32`).
    - If connecting to a private LAN/Tailnet IdP, configure `extra_hosts` and optional custom CA mount (`DROPLANE_OIDC_CA_FILE`) in `docker-compose.yml`.
 3. Build and start:
@@ -155,6 +155,8 @@ Verify:
 ---
 
 ### 4. Configure Reverse Proxy & Public HTTPS
+
+Both proxy templates use single-domain mode by default. For wildcard mode enable both `Wildcard 1/2` and `Wildcard 2/2`. Review the literal env file with `bash deploy/preflight.sh --check-env FILE`. Check actual proxy settings, 2FA and SQLite login policy separately.
 
 - **Caddy** (`deploy/Caddyfile.example`):
   - Primary block `drop.example.com`: `reverse_proxy 127.0.0.1:8090 { flush_interval -1 }`.
@@ -174,7 +176,7 @@ Verify:
 Refer to `deploy/oidc-authentik.md` for detailed IdP fields.
 
 - **Standalone Account + TOTP 2FA**:
-  - Recommended: sign in once to `/admin`, open **`/admin/security`**, create the standalone username + password (`>= 10` chars), enroll RFC 6238 TOTP 2FA, save the 8 one-time recovery codes, then disable token web login.
+  - Recommended: sign in once to `/admin`, open **`/admin/security`**, create the standalone username + password (`>= 10` chars), enroll RFC 6238 TOTP 2FA, save the 8 one-time recovery codes, test the new login in another browser, then disable token web login. All token-based web sessions are revoked immediately.
   - Headless bootstrap alternative: generate hash offline with `droplane admin hash-password` (reads stdin without echo) and set `DROPLANE_ADMIN_USERNAME` + `DROPLANE_ADMIN_PASSWORD_HASH` + `DROPLANE_ADMIN_ALLOW_TOKEN_LOGIN=false`.
 - **Self-Hosted OIDC SSO (authentik / Authelia / Keycloak / Pocket ID)**:
   - Register exact Redirect URI in IdP: `<DROPLANE_BASE_URL>/admin/auth/oidc/callback`.
@@ -204,6 +206,7 @@ curl -sI "https://${DOMAIN}/admin" | grep -iE '^(HTTP/|cache-control:|referrer-p
 
 # 4. Wildcard isolation checks (when PREVIEW_DOMAIN is set)
 if [ -n "${PREVIEW_DOMAIN}" ]; then
+  # A made-up token can only check routing. Confirm isolation with an existing authorized test preview too.
   test "$(curl -s -o /dev/null -w '%{http_code}' "https://${DOMAIN}/w/probe/")" = "404"
   test "$(curl -s -o /dev/null -w '%{http_code}' "https://probe.${PREVIEW_DOMAIN}/admin")" = "404"
   test "$(curl -s -o /dev/null -w '%{http_code}' "https://probe.${PREVIEW_DOMAIN}/healthz")" = "404"
@@ -216,17 +219,8 @@ Confirm all assertions pass and the service is active (`systemctl is-active drop
 
 ### 7. Day-2 Operations: Upgrade, Encrypted Backup, Emergency Recovery & Client Binding
 
-- **Zero-downtime binary upgrade (`systemd`)**:
-  1. Build new binary (`make build-linux-amd64` / `arm64`) and copy to `/opt/droplane/releases/<new-tag>/droplane`.
-  2. Switch symlink atomically: `sudo ln -sfn /opt/droplane/releases/<new-tag> /opt/droplane/current`.
-  3. Restart: `sudo systemctl restart droplane.service` (SQLite schema migrations run automatically on startup).
-  4. Re-run Step 6 verification. To roll back, point `/opt/droplane/current` back to the previous release directory and restart.
-- **Encrypted SQLite backup** (always encrypt and store separately from `/etc/droplane/env`!):
-  ```bash
-  umask 077
-  sqlite3 /var/lib/droplane/droplane.db ".backup /var/backups/droplane/droplane-$(date -u +%Y%m%d).db"
-  # Encrypt with an offline key (e.g. age or gpg), then delete the plaintext copy
-  ```
+- **Encrypted backups** Use `bash deploy/backup.sh create /var/lib/droplane/droplane.db "$backup" "$AGE_RECIPIENT"` with an unused path and a public age recipient. Verify on a recovery machine with `bash deploy/backup.sh verify "$backup" "$identity_file"`. This covers SQLite only. Store protected configuration and TOTP encryption keys separately. For a matched snapshot of the database and artifacts, stop the service for both copies. Keep an encrypted copy off-host.
+- **Binary upgrade** Schedule a brief interruption. Verify the backup, previous version and new checksums. Install the binary at `/opt/droplane/releases/<new-tag>/droplane`, switch `/opt/droplane/current`, restart the service and repeat Step 6. If startup migrated SQLite, check schema compatibility before rollback. Restore into an empty directory if needed. Reconcile post-backup access and revocation changes before going live.
 - **Offline admin emergency recovery** (lost 2FA device or forgotten standalone password):
   ```bash
   # systemd host:

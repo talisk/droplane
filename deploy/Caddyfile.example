@@ -1,40 +1,39 @@
 # Example Caddyfile for Droplane
 # Supports both:
-#   1. Single-domain mode (leave DROPLANE_PREVIEW_DOMAIN empty; omit the *.p.example.com block)
-#   2. Wildcard Web preview domain (*.p.example.com) for full origin isolation & root-path SPAs
+#   1. Single-domain mode (default, leave DROPLANE_PREVIEW_DOMAIN empty)
+#   2. Wildcard Web previews (set DROPLANE_PREVIEW_DOMAIN and enable BOTH wildcard sections)
 #
-# Replace drop.example.com and *.p.example.com with your own domain.
-# Wildcard TLS requires a DNS-01 ACME provider (e.g. cloudflare, tencentcloud, route53, alidns).
+# Replace the example domains. Keep access logging off or redact hosts, URLs and referrers
+# containing release links, preview tokens and OIDC callback parameters.
+# Note: Single-domain HTTPS works out of the box with stock `caddy` (HTTP-01).
+# Wildcard TLS (*.p.example.com) requires a Caddy build with a DNS-01 plugin (via xcaddy or Docker,
+# e.g. cloudflare, tencentcloud, route53, alidns; distro `apt install caddy` does not bundle DNS plugins).
 
 drop.example.com {
-    encode zstd gzip
+	encode zstd gzip
 
-    # Defense-in-depth when wildcard preview domain (*.p.example.com) is enabled:
-    # block /w/* on the primary origin (Droplane also returns 404 on /w/* when DROPLANE_PREVIEW_DOMAIN is set).
-    # Comment out these two lines ONLY if deploying in single-domain mode (DROPLANE_PREVIEW_DOMAIN="").
-    @main_web_preview path /w /w/*
-    respond @main_web_preview 404
+	# Wildcard 1/2: also block /w/* on the primary origin at the proxy.
+	# @main_web_preview path /w /w/*
+	# respond @main_web_preview 404
 
-    # Optional Mode A (Private /admin): restrict /admin to your VPN/Tailnet/LAN CIDR.
-    # Leave commented for Mode B/C/D (Public /admin protected by Standalone 2FA and/or OIDC SSO).
-    # @admin_denied {
-    #     path /admin /admin/*
-    #     not remote_ip 100.64.0.0/10 192.168.0.0/16
-    # }
-    # respond @admin_denied 404
+	# Optional Mode A (Private /admin): restrict /admin to your VPN/Tailnet/LAN CIDR.
+	# Leave commented for Mode B/C/D (Public /admin protected by Standalone 2FA and/or OIDC SSO).
+	# @admin_denied {
+	# 	path /admin /admin/*
+	# 	not remote_ip 100.64.0.0/10 192.168.0.0/16
+	# }
+	# respond @admin_denied 404
 
-    reverse_proxy 127.0.0.1:8090 {
-        flush_interval -1
-    }
+	reverse_proxy 127.0.0.1:8090 {
+		flush_interval -1
+	}
 }
 
-# Optional: Wildcard Web Preview Domain (*.p.example.com)
-# Delete this block if you deploy in single-domain mode (DROPLANE_PREVIEW_DOMAIN="").
-*.p.example.com {
-    # Configure DNS-01 provider for wildcard HTTPS certificates, e.g.:
-    # tls {
-    #     dns <your-dns-provider> ...
-    # }
-    encode zstd gzip
-    reverse_proxy 127.0.0.1:8090
-}
+# Wildcard 2/2: configure your DNS-01 provider and the matching preview domain.
+# *.p.example.com {
+# 	tls {
+# 		dns <your-dns-provider> ...
+# 	}
+# 	encode zstd gzip
+# 	reverse_proxy 127.0.0.1:8090
+# }

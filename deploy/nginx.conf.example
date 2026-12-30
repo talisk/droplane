@@ -1,21 +1,28 @@
 # Example Nginx reverse proxy config for Droplane
 # Supports both:
-#   1. Single-domain mode (leave DROPLANE_PREVIEW_DOMAIN empty; remove the second server block)
-#   2. Wildcard Web preview domain (*.p.example.com) for full origin isolation & root-path SPAs
+#   1. Single-domain mode (default, leave DROPLANE_PREVIEW_DOMAIN empty)
+#   2. Wildcard Web previews (set DROPLANE_PREVIEW_DOMAIN and enable BOTH wildcard sections)
 #
 # Replace drop.example.com, p.example.com, and TLS certificate paths with your own values.
+# On Nginx older than 1.25.1, omit "http2 on;" and add "http2" after "ssl" on each listen line.
+# Keep access logging off or use a format that omits hosts, URLs and referrers
+# containing release links, preview tokens and OIDC callback parameters.
 
 server {
     listen 80;
     listen [::]:80;
     server_name drop.example.com;
-    return 301 https://$host$request_uri;
+    access_log off;
+    return 301 https://$server_name$request_uri;
 }
 
 server {
-    listen 443 ssl http2;
-    listen [::]:443 ssl http2;
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
     server_name drop.example.com;
+    access_log off;
+    if ($host != $server_name) { return 404; }
 
     ssl_certificate     /etc/letsencrypt/live/drop.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/drop.example.com/privkey.pem;
@@ -24,6 +31,13 @@ server {
     # Match or exceed DROPLANE_MAX_UPLOAD_MB (default 512m)
     client_max_body_size 512m;
 
+    # Apply the same forwarding policy to /admin and the rest of the site.
+    # Behind another proxy, configure ngx_http_realip_module for trusted peers first.
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+
     # Optional defense-in-depth: restrict /admin to your VPN/Tailnet/LAN CIDR only.
     # Leave commented if you expose /admin publicly with Standalone 2FA and/or OIDC SSO.
     # location ^~ /admin {
@@ -31,15 +45,11 @@ server {
     #     allow 192.168.0.0/16;  # LAN
     #     deny all;
     #     proxy_pass http://127.0.0.1:8090;
-    #     include /etc/nginx/proxy_params;
     # }
 
-    # Defense-in-depth when wildcard preview domain (*.p.example.com) is enabled:
-    # block /w/* on the primary origin (Droplane also returns 404 on /w/* when DROPLANE_PREVIEW_DOMAIN is set).
-    # Remove this block ONLY if deploying in single-domain mode (DROPLANE_PREVIEW_DOMAIN="").
-    location ^~ /w/ {
-        return 404;
-    }
+    # Wildcard 1/2: also block /w/* on the primary origin at the proxy.
+    # location = /w { return 404; }
+    # location ^~ /w/ { return 404; }
 
     location / {
         proxy_pass http://127.0.0.1:8090;
@@ -50,33 +60,27 @@ server {
         proxy_buffering off;
         proxy_read_timeout 300s;
         proxy_send_timeout 300s;
-
-        proxy_set_header Host              $host;
-        # Overwrite X-Forwarded-For with $remote_addr so clients cannot spoof rate-limit IPs.
-        # (If behind Cloudflare, configure ngx_http_realip_module with CF-Connecting-IP first.)
-        proxy_set_header X-Real-IP         $remote_addr;
-        proxy_set_header X-Forwarded-For   $remote_addr;
-        proxy_set_header X-Forwarded-Proto $scheme;
     }
 }
 
-# Optional: Wildcard Web Preview Domain (*.p.example.com)
-# Delete this block if you deploy in single-domain mode (DROPLANE_PREVIEW_DOMAIN="").
-server {
-    listen 443 ssl http2;
-    listen [::]:443 ssl http2;
-    server_name *.p.example.com;
-
-    ssl_certificate     /etc/letsencrypt/live/p.example.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/p.example.com/privkey.pem;
-    ssl_protocols       TLSv1.2 TLSv1.3;
-
-    location / {
-        proxy_pass http://127.0.0.1:8090;
-        proxy_http_version 1.1;
-        proxy_set_header Host              $host;
-        proxy_set_header X-Real-IP         $remote_addr;
-        proxy_set_header X-Forwarded-For   $remote_addr;
-        proxy_set_header X-Forwarded-Proto $scheme;
-    }
-}
+# Wildcard 2/2: use a certificate covering *.p.example.com.
+# server {
+#     listen 443 ssl;
+#     listen [::]:443 ssl;
+#     http2 on;
+#     server_name *.p.example.com;
+#     access_log off;
+#
+#     ssl_certificate     /etc/letsencrypt/live/p.example.com/fullchain.pem;
+#     ssl_certificate_key /etc/letsencrypt/live/p.example.com/privkey.pem;
+#     ssl_protocols       TLSv1.2 TLSv1.3;
+#
+#     location / {
+#         proxy_pass http://127.0.0.1:8090;
+#         proxy_http_version 1.1;
+#         proxy_set_header Host              $host;
+#         proxy_set_header X-Real-IP         $remote_addr;
+#         proxy_set_header X-Forwarded-For   $remote_addr;
+#         proxy_set_header X-Forwarded-Proto $scheme;
+#     }
+# }

@@ -15,7 +15,7 @@ Droplane supports three complementary authentication mechanisms for the `/admin`
 2. Create your standalone **Username** and **Password** (`>= 10` characters).
 3. Click **开始配置 2FA**, scan the QR code in Apple Passwords / 1Password / Bitwarden / Google Authenticator, and confirm with a live 6-digit code.
 4. Save the **8 one-time recovery codes** (displayed only once).
-5. Click **禁用令牌网页登录** so `/admin` only accepts your standalone account + 2FA (or OIDC), while `droplane` CLI continues using tokens seamlessly.
+5. Verify the new account in another browser, then click **禁用令牌网页登录**. This immediately revokes all token-based web sessions. CLI and REST API access still work.
 
 ### Bootstrap via Environment Variables (Optional)
 Generate a PBKDF2-HMAC-SHA256 hash offline without storing a plaintext password in `/etc/droplane/env`:

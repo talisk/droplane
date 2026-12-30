@@ -48,8 +48,8 @@ var definitions = []struct {
 	{
 		slug:        "droplane-deploy",
 		title:       "服务端部署、升级与离线救援",
-		summary:     "在自托管 VPS 或 Docker 主机上部署与无停机升级 Droplane 服务端，涵盖宿主机预检、systemd/Docker Compose、Caddy/Nginx/Tunnel 反代与通配 HTTPS、独立 2FA / OIDC（authentik）鉴权、加密备份与离线重置。",
-		scope:       "服务端部署 · 反代与 TLS · 2FA / OIDC SSO · 无停机升级 · 备份与应急恢复",
+		summary:     "在自托管 VPS 或 Docker 主机上部署 Droplane 服务端，涵盖宿主机预检、systemd/Docker Compose、Caddy/Nginx/Tunnel 反代与通配 HTTPS、独立 2FA / OIDC（authentik）鉴权、加密备份与离线重置。单实例升级需短暂重启。",
+		scope:       "服务端部署 · 反代与 TLS · 2FA / OIDC SSO · 升级与回滚 · 备份与应急恢复",
 		requiredKey: "目标宿主机 SSH / Docker 权限（不依赖上传令牌）",
 	},
 }
